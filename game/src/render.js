@@ -1,467 +1,473 @@
-// render.js — pseudo-3D road renderer for Sunset Cay GP: segmented track
-// with curves and hills, sunset sky with parallax islands, projected
-// sprites and karts, fog, particles, boost flames and the minimap.
-'use strict';
-window.KART = window.KART || {};
+// Skyfall Isles GP — renderer.
+//
+// Classic segmented pseudo-3D: project a window of road segments from
+// the camera, paint them near-to-far with hill clipping, then paint
+// scenery, items and karts far-to-near into the same frame. Above the
+// horizon: a zone-blended sky with sun, rainbow or aurora, parallax
+// floating isles and a sea of clouds the track floats over. Speed is
+// sold with a widening field of view under boost, slipstream streaks,
+// drift sparks and a soft vignette — all cheap canvas work.
+"use strict";
+window.SKY = window.SKY || {};
 
-const CAM_H = 1150;
-const CAM_DEPTH = 0.84;
-const PLAYER_Z = CAM_H * CAM_DEPTH;
-const DRAW_DIST = 150;
-
-const PALETTE = {
-  skyTop: '#33155e', skyMid: '#b83a6e', skyLow: '#ff9a5c', horizon: '#ffd9a0',
-  sun: '#fff3b0', sea: '#1b7f9e', seaLight: '#39c2d7',
-  mountainFar: '#5b2a6e', mountainNear: '#3d1d52',
-  groundA: '#2fae7d', groundB: '#27996c', sand: '#f2d492', sandB: '#e9c87e',
-  roadA: '#454e66', roadB: '#3e465e', lane: '#fff3d6',
-  rumbleA: '#ff5d5d', rumbleB: '#fff3e0', fog: '255,170,120'
-};
-
-function createRenderer(canvas, sprites) {
-  const g = canvas.getContext('2d');
-  const T = window.KART.track;
-  const SPRITE_W = window.KART.sprites.SPRITE_WIDTH;
-  let W = 1280, H = 800;
-
-  function resize() {
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
-    W = canvas.clientWidth || window.innerWidth;
-    H = canvas.clientHeight || window.innerHeight;
-    canvas.width = Math.round(W * dpr);
-    canvas.height = Math.round(H * dpr);
-    g.setTransform(dpr, 0, 0, dpr, 0, 0);
-  }
-
-  function polygon(x1, y1, x2, y2, x3, y3, x4, y4, color) {
-    g.fillStyle = color;
-    g.beginPath();
-    g.moveTo(x1, y1); g.lineTo(x2, y2); g.lineTo(x3, y3); g.lineTo(x4, y4);
-    g.closePath(); g.fill();
-  }
-
-  function project(p, camX, camY, camZ) {
-    p.camera.x = -camX;
-    p.camera.y = p.world.y - camY;
-    p.camera.z = p.world.z - camZ;
-    p.screen.scale = CAM_DEPTH / Math.max(1, p.camera.z);
-    p.screen.x = Math.round(W / 2 + p.screen.scale * p.camera.x * W / 2);
-    p.screen.y = Math.round(H / 2 - p.screen.scale * p.camera.y * H / 2);
-    p.screen.w = Math.round(p.screen.scale * T.ROAD_W * W / 2);
-  }
-
-  function drawSky(view) {
-    const grad = g.createLinearGradient(0, 0, 0, H * 0.62);
-    grad.addColorStop(0, PALETTE.skyTop);
-    grad.addColorStop(0.45, PALETTE.skyMid);
-    grad.addColorStop(0.8, PALETTE.skyLow);
-    grad.addColorStop(1, PALETTE.horizon);
-    g.fillStyle = grad;
-    g.fillRect(0, 0, W, H);
-    // low sun with retro slice lines
-    const sunX = W * 0.72 - (view.skyOff * 0.35 % (W * 1.4));
-    const sunY = H * 0.345, sunR = H * 0.155;
-    const sg = g.createRadialGradient(sunX, sunY, 8, sunX, sunY, sunR * 1.9);
-    sg.addColorStop(0, 'rgba(255,243,176,.95)');
-    sg.addColorStop(0.4, 'rgba(255,190,110,.55)');
-    sg.addColorStop(1, 'rgba(255,150,90,0)');
-    g.fillStyle = sg;
-    g.beginPath(); g.arc(sunX, sunY, sunR * 1.9, 0, 7); g.fill();
-    g.fillStyle = PALETTE.sun;
-    g.beginPath(); g.arc(sunX, sunY, sunR, 0, 7); g.fill();
-    g.fillStyle = 'rgba(184,58,110,.55)';
-    for (let i = 0; i < 4; i++) g.fillRect(sunX - sunR, sunY + sunR * (0.18 + i * 0.2), sunR * 2, 3 + i * 2.4);
-    // clouds
-    g.fillStyle = 'rgba(255,205,190,.52)';
-    for (let i = 0; i < 7; i++) {
-      const cx = ((i * 331 + view.time * 6 - view.skyOff * 0.6) % (W + 360) + W + 360) % (W + 360) - 180;
-      const cy = 36 + (i * 53) % Math.round(H * 0.24);
-      const s = 0.7 + (i % 3) * 0.35;
-      g.beginPath();
-      g.ellipse(cx, cy, 74 * s, 17 * s, 0, 0, 7);
-      g.ellipse(cx + 44 * s, cy + 6 * s, 52 * s, 13 * s, 0, 0, 7);
-      g.ellipse(cx - 48 * s, cy + 7 * s, 46 * s, 12 * s, 0, 0, 7);
-      g.fill();
-    }
-    // birds
-    g.strokeStyle = 'rgba(40,18,60,.8)'; g.lineWidth = 2.4; g.lineCap = 'round';
-    for (let i = 0; i < 5; i++) {
-      const bx = ((i * 263 + view.time * 26) % (W + 120)) - 60;
-      const by = 60 + (i * 41) % 120 + Math.sin(view.time * 2 + i) * 5;
-      const flap = Math.sin(view.time * 7 + i * 1.7) * 5;
-      g.beginPath();
-      g.moveTo(bx - 11, by + flap); g.quadraticCurveTo(bx - 4, by - 5, bx, by);
-      g.quadraticCurveTo(bx + 4, by - 5, bx + 11, by + flap);
-      g.stroke();
-    }
-    // sea band just above the road horizon, islands rising out of it
-    const seaY = H * 0.472;
-    const seaGrad = g.createLinearGradient(0, seaY, 0, H * 0.53);
-    seaGrad.addColorStop(0, PALETTE.seaLight);
-    seaGrad.addColorStop(1, PALETTE.sea);
-    g.fillStyle = seaGrad;
-    g.fillRect(0, seaY, W, H * 0.058);
-    g.fillStyle = 'rgba(255,240,200,.8)';
-    for (let i = 0; i < 42; i++) {
-      const sx = ((i * 197 + Math.sin(view.time * 1.6 + i) * 22) % W + W) % W;
-      const sy = seaY + 3 + (i * 29) % Math.round(H * 0.045);
-      g.fillRect(sx, sy, 16 + (i % 4) * 9, 2.2);
-    }
-    // island silhouettes, two parallax layers
-    drawIslands(view.hillOff * 0.4, H * 0.5, 62, PALETTE.mountainFar, 0.5);
-    drawIslands(view.hillOff, H * 0.522, 88, PALETTE.mountainNear, 0.82);
-  }
-
-  function drawIslands(offset, baseY, amp, color, alpha) {
-    g.save();
-    g.globalAlpha = alpha;
-    g.fillStyle = color;
-    g.beginPath();
-    g.moveTo(0, baseY);
-    const span = 420;
-    for (let x = 0; x <= W + span; x += 14) {
-      const wx = x + offset;
-      const y = baseY - Math.abs(Math.sin(wx / span * Math.PI)) * amp
-        - Math.sin(wx / 97) * amp * 0.16;
-      g.lineTo(x, y);
-    }
-    g.lineTo(W, baseY);
-    g.closePath(); g.fill();
-    g.restore();
-  }
-
-  function renderSegment(seg, x1, y1, w1, x2, y2, w2) {
-    const band = seg.band;
-    // ground (full width strip)
-    g.fillStyle = band ? PALETTE.groundB : PALETTE.groundA;
-    g.fillRect(0, y2, W, y1 - y2);
-    // sand shoulder
-    polygon(x1 - w1 * 1.22, y1, x1 + w1 * 1.22, y1, x2 + w2 * 1.22, y2, x2 - w2 * 1.22, y2,
-      band ? PALETTE.sandB : PALETTE.sand);
-    // causeway shortcut strip (paved, teal-edged) on the right
-    if (seg.causeway === 1) {
-      polygon(x1 + w1 * 1.02, y1, x1 + w1 * 1.92, y1, x2 + w2 * 1.92, y2, x2 + w2 * 1.02, y2, '#d9c9a8');
-      polygon(x1 + w1 * 1.86, y1, x1 + w1 * 1.95, y1, x2 + w2 * 1.95, y2, x2 + w2 * 1.86, y2, '#14b8a6');
-    }
-    // rumble strips
-    polygon(x1 - w1 * 1.09, y1, x1 - w1, y1, x2 - w2, y2, x2 - w2 * 1.09, y2,
-      band ? PALETTE.rumbleB : PALETTE.rumbleA);
-    polygon(x1 + w1, y1, x1 + w1 * 1.09, y1, x2 + w2 * 1.09, y2, x2 + w2, y2,
-      band ? PALETTE.rumbleA : PALETTE.rumbleB);
-    // asphalt
-    polygon(x1 - w1, y1, x1 + w1, y1, x2 + w2, y2, x2 - w2, y2,
-      band ? PALETTE.roadB : PALETTE.roadA);
-    // start / finish checkerboard
-    if (seg.startLine) {
-      const cols = 10;
-      for (let c = 0; c < cols; c++) {
-        if ((c + seg.index) % 2) continue;
-        const fx1 = x1 - w1 + (2 * w1 * c) / cols, fx2 = x1 - w1 + (2 * w1 * (c + 1)) / cols;
-        const gx1 = x2 - w2 + (2 * w2 * c) / cols, gx2 = x2 - w2 + (2 * w2 * (c + 1)) / cols;
-        polygon(fx1, y1, fx2, y1, gx2, y2, gx1, y2, '#f8fafc');
-      }
-    } else if (band === 0) {
-      // dashed lane lines
-      for (const lane of [-0.34, 0.34]) {
-        const lw1 = Math.max(1, w1 * 0.016), lw2 = Math.max(1, w2 * 0.016);
-        polygon(x1 + w1 * lane - lw1, y1, x1 + w1 * lane + lw1, y1,
-          x2 + w2 * lane + lw2, y2, x2 + w2 * lane - lw2, y2, PALETTE.lane);
-      }
-    }
-    // boost pad chevrons
-    if (seg.boostPad !== 0) {
-      const cx1 = x1 + w1 * seg.boostPad, cx2 = x2 + w2 * seg.boostPad;
-      const pw1 = w1 * 0.3, pw2 = w2 * 0.3;
-      polygon(cx1 - pw1, y1, cx1 + pw1, y1, cx2 + pw2, y2, cx2 - pw2, y2, 'rgba(20,220,200,.85)');
-      polygon(cx1 - pw1 * 0.55, y1, cx1, (y1 + y2) / 2, cx1 + pw1 * 0.55, y1,
-        cx1, y1 - (y1 - y2) * 0.001, '#eafffb');
-    }
-    // sunset fog
-    if (seg.fog > 0.01) {
-      g.fillStyle = 'rgba(' + PALETTE.fog + ',' + seg.fog.toFixed(3) + ')';
-      g.fillRect(0, y2, W, y1 - y2);
-    }
-  }
-
-  function drawSprite(img, kind, seg, offset, scaleMul, bobY) {
-    const scale = seg.p1.screen.scale;
-    const destW = (SPRITE_W[kind] || 0.5) * (scaleMul || 1) * seg.p1.screen.w;
-    if (destW < 2) return;
-    const destH = destW * img.height / img.width;
-    const destX = seg.p1.screen.x + scale * offset * T.ROAD_W * W / 2 - destW / 2;
-    const destY = seg.p1.screen.y - destH + (bobY || 0);
-    const clipH = seg.clip ? Math.max(0, destY + destH - seg.clip) : 0;
-    if (clipH >= destH) return;
-    if (clipH > 0) {
-      g.drawImage(img, 0, 0, img.width, img.height * (1 - clipH / destH),
-        destX, destY, destW, destH - clipH);
-    } else {
-      g.drawImage(img, destX, destY, destW, destH);
-    }
-    return { x: destX, y: destY, w: destW, h: destH };
-  }
-
-  function drawRivalKart(rival, seg, view) {
-    const scale = seg.p1.screen.scale;
-    const destW = 0.36 * seg.p1.screen.w;
-    if (destW < 3) return;
-    const img = sprites.karts[rival.idx];
-    const destH = destW * img.height / img.width;
-    const cx = seg.p1.screen.x + scale * rival.x * T.ROAD_W * W / 2;
-    const bounce = Math.sin(view.time * 17 + rival.wobble) * destH * 0.012 * (rival.speed / 12000);
-    const baseY = seg.p1.screen.y + bounce;
-    // shadow
-    g.fillStyle = 'rgba(20,16,40,.38)';
-    g.beginPath(); g.ellipse(cx, baseY - destH * 0.02, destW * 0.52, destH * 0.1, 0, 0, 7); g.fill();
-    g.save();
-    g.translate(cx, baseY - destH / 2);
-    if (rival.spinT > 0) g.rotate(rival.spinT * 9);
-    else g.rotate(clampLean(rival) * 0.05);
-    const clipH = seg.clip ? Math.max(0, baseY - seg.clip) : 0;
-    if (clipH < destH) {
-      if (clipH > 0) {
-        g.drawImage(img, 0, 0, img.width, img.height * (1 - clipH / destH),
-          -destW / 2, -destH / 2, destW, destH - clipH);
-      } else g.drawImage(img, -destW / 2, -destH / 2, destW, destH);
-    }
-    g.restore();
-    // name plate when close enough to read
-    const dz = rival.totalZ - view.playerZ;
-    if (destW > 46 && dz > -600 && dz < 15000) {
-      g.font = '800 ' + Math.max(11, Math.min(17, destW * 0.09)) + 'px Arial';
-      const tw = g.measureText(rival.name).width;
-      const nx = cx - tw / 2 - 8, ny = baseY - destH - 26;
-      g.fillStyle = 'rgba(24,16,48,.62)';
-      rrPath(nx, ny, tw + 16, 21, 10); g.fill();
-      g.fillStyle = '#fff7e6'; g.textAlign = 'center'; g.textBaseline = 'middle';
-      g.fillText(rival.name, cx, ny + 11);
-    }
-  }
-  function clampLean(rival) {
-    return Math.sin(rival.totalZ * 0.00032 + rival.lanePhase) * 1.4;
-  }
-  function rrPath(x, y, w, h, r) {
-    g.beginPath();
-    g.moveTo(x + r, y);
-    g.arcTo(x + w, y, x + w, y + h, r);
-    g.arcTo(x + w, y + h, x, y + h, r);
-    g.arcTo(x, y + h, x, y, r);
-    g.arcTo(x, y, x + w, y, r);
-    g.closePath();
-  }
-
-  function drawPlayerKart(state, view) {
-    const p = state.player;
-    const img = sprites.karts[0];
-    const kartW = Math.min(W * 0.315, 402);
-    const kartH = kartW * img.height / img.width;
-    const speedPct = p.speed / 12000;
-    const shake = p.offroad && p.speed > 2000 ? (Math.random() - 0.5) * 9 : 0;
-    const bounce = Math.sin(view.time * 19) * 2.2 * speedPct + shake;
-    const cx = W / 2 + p.steerVis * 34 + (p.drifting ? p.driftDir * 26 : 0);
-    const baseY = H - 60 + bounce;
-    // shadow
-    g.fillStyle = 'rgba(20,16,40,.42)';
-    g.beginPath(); g.ellipse(cx, baseY - 4, kartW * 0.54, kartH * 0.11, 0, 0, 7); g.fill();
-    // boost flames from the exhausts
-    if (p.boostT > 0) {
-      for (const side of [-1, 1]) {
-        const ex = cx + side * kartW * 0.135, ey = baseY - kartH * 0.07;
-        const len = kartH * (0.55 + Math.random() * 0.4);
-        const fg = g.createLinearGradient(0, ey, 0, ey + len);
-        fg.addColorStop(0, '#fff3b0'); fg.addColorStop(0.35, '#ff9a3f');
-        fg.addColorStop(0.75, '#ff5d5d'); fg.addColorStop(1, 'rgba(255,80,80,0)');
-        g.fillStyle = fg;
-        g.beginPath();
-        g.moveTo(ex - kartW * 0.045, ey);
-        g.quadraticCurveTo(ex, ey + len, ex + kartW * 0.045, ey);
-        g.closePath(); g.fill();
-        g.fillStyle = 'rgba(125,243,255,.85)';
-        g.beginPath();
-        g.moveTo(ex - kartW * 0.02, ey);
-        g.quadraticCurveTo(ex, ey + len * 0.55, ex + kartW * 0.02, ey);
-        g.closePath(); g.fill();
-      }
-    }
-    g.save();
-    g.translate(cx, baseY - kartH / 2);
-    if (p.spinT > 0) g.rotate((1.25 - p.spinT) * 10);
-    else g.rotate(p.steerVis * 0.045 + (p.drifting ? p.driftDir * 0.14 : 0));
-    g.drawImage(img, -kartW / 2, -kartH / 2, kartW, kartH);
-    g.restore();
-    // shield bubble
-    if (p.shieldT > 0) {
-      const pulse = 1 + Math.sin(view.time * 6) * 0.03;
-      g.strokeStyle = 'rgba(125,243,255,.9)'; g.lineWidth = 4;
-      g.fillStyle = 'rgba(125,243,255,.13)';
-      g.beginPath();
-      g.ellipse(cx, baseY - kartH * 0.48, kartW * 0.52 * pulse, kartH * 0.56 * pulse, 0, 0, 7);
-      g.fill(); g.stroke();
-      g.strokeStyle = 'rgba(255,255,255,.75)'; g.lineWidth = 3;
-      g.beginPath();
-      g.ellipse(cx, baseY - kartH * 0.48, kartW * 0.52 * pulse, kartH * 0.56 * pulse, 0, Math.PI * 1.05, Math.PI * 1.45);
-      g.stroke();
-    }
-    // speed streaks while boosting
-    if (p.boostT > 0 && p.speed > 11000) {
-      g.strokeStyle = 'rgba(255,255,255,.22)'; g.lineWidth = 3; g.lineCap = 'round';
-      for (let i = 0; i < 10; i++) {
-        const a = (i / 10) * Math.PI * 2 + view.time * 3;
-        const r1 = Math.min(W, H) * (0.46 + (i % 3) * 0.09);
-        const sx = W / 2 + Math.cos(a) * r1, sy = H / 2 + Math.sin(a) * r1 * 0.72;
-        g.beginPath(); g.moveTo(sx, sy);
-        g.lineTo(sx + Math.cos(a) * 46, sy + Math.sin(a) * 33); g.stroke();
-      }
-    }
-  }
-
-  function draw(state, view) {
-    const segs = state.segs, N = state.N, trackLen = state.trackLen;
-    const p = state.player;
-    const position = (((p.totalZ - PLAYER_Z) % trackLen) + trackLen) % trackLen;
-    const playerSeg = state.segAt(p.totalZ);
-    const baseSeg = state.segAt(position);
-    const basePct = (((position % T.SEG_LEN) + T.SEG_LEN) % T.SEG_LEN) / T.SEG_LEN;
-    const playerPct = (((p.totalZ % T.SEG_LEN) + T.SEG_LEN) % T.SEG_LEN) / T.SEG_LEN;
-    const playerY = playerSeg.p1.world.y +
-      (playerSeg.p2.world.y - playerSeg.p1.world.y) * playerPct;
-    const camX = p.x * T.ROAD_W;
-    const camY = CAM_H + playerY;
-
-    drawSky(view);
-    // ground base below horizon (segments paint over it)
-    g.fillStyle = PALETTE.groundB;
-    g.fillRect(0, H * 0.52, W, H * 0.48);
-
-    // bucket rivals / bananas / rockets by segment for painter's order
-    const buckets = {};
-    function bucket(totalZ, obj) {
-      const idx = state.segAt(totalZ).index;
-      (buckets[idx] = buckets[idx] || []).push(obj);
-    }
-    for (const r of state.rivals) bucket(r.totalZ, { kind: 'rival', obj: r });
-    for (const b of state.bananas) bucket(b.totalZ, { kind: 'banana', obj: b });
-    for (const rk of state.rockets) bucket(rk.totalZ, { kind: 'rocket', obj: rk });
-
-    let maxy = H;
-    let x = 0, dx = -(baseSeg.curve * basePct);
-    const visible = [];
-    for (let n = 0; n < DRAW_DIST; n++) {
-      const seg = segs[(baseSeg.index + n) % N];
-      seg.looped = seg.index < baseSeg.index;
-      seg.fog = 1 - Math.exp(-2.6 * Math.pow(n / DRAW_DIST, 2.1));
-      seg.clip = maxy;
-      const loopZ = seg.looped ? trackLen : 0;
-      project(seg.p1, camX - x, camY, position - loopZ);
-      project(seg.p2, camX - x - dx, camY, position - loopZ);
-      x += dx; dx += seg.curve;
-      if (seg.p1.camera.z <= CAM_DEPTH || seg.p2.screen.y >= seg.p1.screen.y ||
-          seg.p2.screen.y >= maxy) continue;
-      renderSegment(seg, seg.p1.screen.x, seg.p1.screen.y, seg.p1.screen.w,
-        seg.p2.screen.x, seg.p2.screen.y, seg.p2.screen.w);
-      maxy = seg.p1.screen.y;
-      visible.push(seg);
-    }
-
-    // sprites + karts, far to near
-    view.playerZ = p.totalZ;
-    for (let i = visible.length - 1; i >= 0; i--) {
-      const seg = visible[i];
-      for (const spr of seg.sprites) {
-        const bob = spr.kind === 'balloon' ? Math.sin(view.time * 0.7 + seg.index) * 14 : 0;
-        const lift = spr.kind === 'balloon' ? -seg.p1.screen.w * 1.5 : 0;
-        drawSprite(sprites[spr.kind], spr.kind, seg, spr.offset, spr.scale, bob + lift);
-      }
-      if (seg.itemRow) {
-        for (const box of seg.itemRow) {
-          if (box.taken) continue;
-          const bob = Math.sin(view.time * 3.4 + seg.index + box.offset * 4) * seg.p1.screen.w * 0.035;
-          drawSprite(sprites.itemBox, 'itemBox', seg, box.offset, 1,
-            bob - seg.p1.screen.w * 0.1);
-        }
-      }
-      const items = buckets[seg.index];
-      if (items) {
-        for (const it of items) {
-          if (it.kind === 'rival') drawRivalKart(it.obj, seg, view);
-          else if (it.kind === 'banana')
-            drawSprite(sprites.banana, 'banana', seg, it.obj.x, 1, 0);
-          else if (it.kind === 'rocket')
-            drawSprite(sprites.rocket, 'rocket', seg, it.obj.x, 1,
-              -seg.p1.screen.w * 0.16 + Math.sin(view.time * 22) * 3);
-        }
-      }
-    }
-
-    // world particles (drift sparks, dust, boost embers)
-    for (const pt of state.particles) {
-      let dz = pt.z - position;
-      dz = ((dz % trackLen) + trackLen) % trackLen;
-      if (dz < 240 || dz > 26000) continue;
-      const scale = CAM_DEPTH / dz;
-      const sx = W / 2 + scale * (pt.x * T.ROAD_W - camX) * W / 2;
-      const sy = H / 2 - scale * (pt.y + playerY - camY) * H / 2;
-      const r = Math.max(1.5, pt.size * scale * W / 2 * 0.2);
-      g.globalAlpha = Math.max(0, Math.min(1, pt.life / pt.maxLife));
-      g.fillStyle = pt.color;
-      g.beginPath(); g.arc(sx, sy, r, 0, 7); g.fill();
-    }
-    g.globalAlpha = 1;
-
-    if (!view.hidePlayer) drawPlayerKart(state, view);
-
-    // confetti (finish celebration, screen space)
-    if (view.confetti && view.confetti.length) {
-      for (const c of view.confetti) {
-        g.save();
-        g.translate(c.x, c.y); g.rotate(c.rot);
-        g.fillStyle = c.color;
-        g.fillRect(-c.s / 2, -c.s / 4, c.s, c.s / 2);
-        g.restore();
-      }
-    }
-    // gentle vignette
-    const vg = g.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.55, W / 2, H / 2, Math.max(W, H) * 0.78);
-    vg.addColorStop(0, 'rgba(30,10,50,0)');
-    vg.addColorStop(1, 'rgba(30,10,50,.32)');
-    g.fillStyle = vg;
-    g.fillRect(0, 0, W, H);
-  }
-
-  function drawMinimap(mm, state, outline) {
-    const mg = mm.getContext('2d');
-    const mw = mm.width, mh = mm.height;
-    mg.clearRect(0, 0, mw, mh);
-    const pad = 12;
-    const sx = (mw - pad * 2) / Math.max(1, outline.maxX - outline.minX);
-    const sy = (mh - pad * 2) / Math.max(1, outline.maxY - outline.minY);
-    const s = Math.min(sx, sy);
-    const ox = pad + (mw - pad * 2 - (outline.maxX - outline.minX) * s) / 2;
-    const oy = pad + (mh - pad * 2 - (outline.maxY - outline.minY) * s) / 2;
-    function pt(p) { return [ox + (p.x - outline.minX) * s, oy + (p.y - outline.minY) * s]; }
-    mg.lineJoin = 'round'; mg.lineCap = 'round';
-    mg.strokeStyle = 'rgba(255,247,230,.92)'; mg.lineWidth = 7;
-    mg.beginPath();
-    outline.pts.forEach(function (p, i) {
-      const q = pt(p);
-      if (i === 0) mg.moveTo(q[0], q[1]); else mg.lineTo(q[0], q[1]);
-    });
-    mg.closePath(); mg.stroke();
-    mg.strokeStyle = '#454e66'; mg.lineWidth = 4;
-    mg.stroke();
-    const colors = window.KART.sprites.RACERS;
-    const all = state.rivals.concat([state.player]);
-    for (const k of all) {
-      const idx = state.segAt(k.totalZ).index;
-      const q = pt(outline.pts[idx]);
-      mg.fillStyle = colors[k.idx].body;
-      mg.beginPath(); mg.arc(q[0], q[1], k.isPlayer ? 6 : 4.6, 0, 7); mg.fill();
-      mg.lineWidth = 2; mg.strokeStyle = k.isPlayer ? '#ffffff' : 'rgba(20,16,40,.7)';
-      mg.stroke();
-    }
-  }
-
-  return { resize: resize, draw: draw, drawMinimap: drawMinimap, PLAYER_Z: PLAYER_Z };
+function hexRgb(hex) {
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function mixHex(a, b, t) {
+  const A = hexRgb(a), B = hexRgb(b);
+  return `rgb(${A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(",")})`;
 }
 
-window.KART.render = { createRenderer: createRenderer, PLAYER_Z: PLAYER_Z };
+function poly2(c, x1, y1, x2, y2, x3, y3, x4, y4) {
+  c.beginPath();
+  c.moveTo(x1, y1); c.lineTo(x2, y2); c.lineTo(x3, y3); c.lineTo(x4, y4);
+  c.closePath(); c.fill();
+}
+
+// Distant floating isles + balloons, two parallax layers.
+const SKYLINE = (() => {
+  const rnd = SKY.rng(777);
+  const items = [];
+  for (let i = 0; i < 26; i++)
+    items.push({ x: rnd(), y: 0.05 + rnd() * 0.26, s: 0.5 + rnd() * 1.1,
+                 layer: i % 2, balloon: rnd() < 0.3, seed: rnd() });
+  return items;
+})();
+
+SKY.render = function (c, w, h, G) {
+  const track = G.track, p = G.player;
+  const baseSeg = SKY.segAt(track, p.progress);
+  const zone = SKY.ZONES[baseSeg.zone];
+  const zone2 = SKY.ZONES[baseSeg.nextZone];
+  const blend = baseSeg.blend;
+  const horizon = h * 0.46;
+
+  // ------------------------------------------------------------ sky
+  const sky = c.createLinearGradient(0, 0, 0, horizon * 1.25);
+  for (let i = 0; i < 4; i++)
+    sky.addColorStop(i / 3, mixHex(zone.sky[i], zone2.sky[i], blend));
+  c.fillStyle = sky;
+  c.fillRect(0, 0, w, h);
+
+  const dark = baseSeg.zone === 4 || baseSeg.zone === 1;
+  if (dark) { // stars
+    c.fillStyle = "rgba(255,255,255,0.85)";
+    for (let i = 0; i < 90; i++) {
+      const sx = ((SKY.hash(i * 3.1) - G.skyOff * 0.004) % 1 + 1) % 1 * w;
+      const sy = SKY.hash(i * 7.7) * horizon * 0.75;
+      const r = 0.8 + SKY.hash(i) * 1.6;
+      c.globalAlpha = 0.35 + 0.65 * Math.abs(Math.sin(G.time * 1.4 + i));
+      c.fillRect(sx, sy, r, r);
+    }
+    c.globalAlpha = 1;
+  }
+  // Sun / moon with halo.
+  const sunX = w * 0.74 - (G.skyOff * 14 % (w * 0.3)), sunY = horizon * 0.52;
+  const halo = c.createRadialGradient(sunX, sunY, 4, sunX, sunY, h * 0.34);
+  halo.addColorStop(0, dark ? "rgba(200,240,255,0.5)" : "rgba(255,220,150,0.75)");
+  halo.addColorStop(1, "rgba(255,220,150,0)");
+  c.fillStyle = halo;
+  c.beginPath(); c.arc(sunX, sunY, h * 0.34, 0, Math.PI * 2); c.fill();
+  c.fillStyle = dark ? "#eaf6ff" : "#fff3c4";
+  c.beginPath(); c.arc(sunX, sunY, h * (dark ? 0.045 : 0.075), 0, Math.PI * 2); c.fill();
+  if (dark) {
+    c.fillStyle = mixHex(zone.sky[1], zone2.sky[1], blend);
+    c.beginPath(); c.arc(sunX + h * 0.03, sunY - h * 0.018, h * 0.04, 0, Math.PI * 2); c.fill();
+  }
+  // Rainbow over the falls; aurora ribbons over the summit.
+  const rainbowAmt = (baseSeg.zone === 2 ? 1 - blend : 0) +
+                     (baseSeg.nextZone === 2 ? blend : 0);
+  if (rainbowAmt > 0.02) {
+    c.save(); c.globalAlpha = 0.55 * rainbowAmt; c.lineWidth = h * 0.022;
+    const cols = ["#ff5d5d", "#ff9e4d", "#ffd23f", "#5fd35f", "#37b6e0", "#8b5cf6"];
+    cols.forEach((col, i) => {
+      c.strokeStyle = col;
+      c.beginPath();
+      c.arc(w * 0.5, horizon * 1.28, h * (0.62 - i * 0.024), Math.PI * 1.08, Math.PI * 1.92);
+      c.stroke();
+    });
+    c.restore();
+  }
+  const auroraAmt = (baseSeg.zone === 4 ? 1 - blend : 0) +
+                    (baseSeg.nextZone === 4 ? blend : 0);
+  if (auroraAmt > 0.02) {
+    c.save();
+    for (let band = 0; band < 3; band++) {
+      const g = c.createLinearGradient(0, h * 0.02, 0, h * 0.34);
+      const col = ["rgba(80,255,180,", "rgba(90,200,255,", "rgba(200,120,255,"][band];
+      g.addColorStop(0, col + "0)");
+      g.addColorStop(0.55, col + (0.34 * auroraAmt) + ")");
+      g.addColorStop(1, col + "0)");
+      c.fillStyle = g;
+      c.beginPath();
+      c.moveTo(-40, h * (0.16 + band * 0.05));
+      for (let x = -40; x <= w + 40; x += 40) {
+        const y = h * (0.16 + band * 0.05) +
+          Math.sin(x / w * 5.2 + G.time * 0.55 + band * 1.7) * h * 0.045;
+        c.lineTo(x, y);
+      }
+      for (let x = w + 40; x >= -40; x -= 40) {
+        const y = h * (0.3 + band * 0.05) +
+          Math.sin(x / w * 5.2 + G.time * 0.55 + band * 1.7 + 0.7) * h * 0.05;
+        c.lineTo(x, y);
+      }
+      c.closePath(); c.fill();
+    }
+    c.restore();
+  }
+  // Parallax isles and balloons.
+  for (const layer of [0, 1]) {
+    for (const it of SKYLINE) {
+      if (it.layer !== layer) continue;
+      const speed = layer === 0 ? 0.012 : 0.03;
+      const sx = (((it.x - G.skyOff * speed) % 1.25) + 1.25) % 1.25 * w - w * 0.12;
+      const sy = it.y * h + Math.sin(G.time * 0.5 + it.seed * 8) * 5;
+      const s = it.s * h * (layer === 0 ? 0.05 : 0.082);
+      c.save();
+      c.globalAlpha = layer === 0 ? 0.42 : 0.68;
+      SKY.drawSprite(c, it.balloon ? "balloon" : "island", sx, sy + s * 0.5, s, it.seed, G.time, baseSeg.zone);
+      c.restore();
+    }
+  }
+  // Cloud sea at the horizon.
+  for (let i = 0; i < 16; i++) {
+    const cx = (((i / 16 - G.skyOff * 0.02) % 1.1) + 1.1) % 1.1 * w - w * 0.05;
+    const cy = horizon + h * 0.015 + SKY.hash(i * 5.3) * h * 0.03;
+    c.fillStyle = `rgba(255,255,255,${0.5 + SKY.hash(i) * 0.4})`;
+    c.beginPath();
+    c.ellipse(cx, cy, w * (0.07 + SKY.hash(i * 2) * 0.06), h * 0.028, 0, 0, Math.PI * 2);
+    c.fill();
+  }
+
+  // ------------------------------------------------------------ road
+  const boostKick = p.boostT > 0 || p.starT > 0 ? 1 : 0;
+  G.fovKick = SKY.lerp(G.fovKick || 0, boostKick, 0.06);
+  const camDepth = 0.84 - 0.13 * G.fovKick;      // wider under boost
+  const playerZ = SKY.CAM_H * camDepth;
+  const camProgress = p.progress - playerZ;
+  const baseIdx = Math.floor(camProgress / SKY.SEG_LEN);
+  const basePct = (camProgress - baseIdx * SKY.SEG_LEN) / SKY.SEG_LEN;
+  const playerSeg = SKY.segAt(track, p.progress);
+  const playerPct = (p.progress % SKY.SEG_LEN) / SKY.SEG_LEN;
+  const playerY = SKY.lerp(playerSeg.y1, playerSeg.y2, playerPct);
+  const shakeX = G.shake > 0 ? (Math.random() - 0.5) * G.shake * 22 : 0;
+  const shakeY = G.shake > 0 ? (Math.random() - 0.5) * G.shake * 16 : 0;
+
+  let x = 0, dx = -(baseSeg.curve * basePct);
+  let maxY = h;
+  const drawables = [];
+
+  for (let n = 0; n < SKY.DRAW_DIST; n++) {
+    const idx = ((baseIdx + n) % track.N + track.N) % track.N;
+    const seg = track.segs[idx];
+    const camX = p.x * SKY.ROAD_W - x;
+    const camY = playerY + SKY.CAM_H;
+    // Effective world z for this window slot, so laps and the grid
+    // behind the start line project correctly across the wrap.
+    const effZ = (baseIdx + n) * SKY.SEG_LEN;
+    project(seg.p1, camX, camY, camProgress, w, h, camDepth, effZ);
+    project(seg.p2, camX - dx, camY, camProgress, w, h, camDepth, effZ + SKY.SEG_LEN);
+    x += dx; dx += seg.curve;
+
+    seg.clip = maxY;
+    if (seg.p1.camera.z <= camDepth || seg.p2.screen.y >= seg.p1.screen.y ||
+        seg.p2.screen.y >= maxY) {
+      seg.hidden = true;
+      continue;
+    }
+    seg.hidden = false;
+    const zc = SKY.ZONES[seg.zone];
+    const alt = (idx >> 1) % 2;
+    // Ground: island grass/snow with speckle texture, then a soft
+    // cloud-white fringe where the island edge falls away.
+    c.fillStyle = zc.ground[alt];
+    c.fillRect(0, seg.p2.screen.y, w, seg.p1.screen.y - seg.p2.screen.y);
+    if (seg.p1.screen.w > 26) {
+      c.fillStyle = "rgba(255,255,255,0.16)";
+      for (let i = 0; i < 5; i++) {
+        const fx = SKY.hash(idx * 13.7 + i * 7.1) * w;
+        const fy = seg.p2.screen.y + SKY.hash(idx * 3.3 + i) * (seg.p1.screen.y - seg.p2.screen.y);
+        const fr = Math.max(1.2, seg.p1.screen.w * 0.012);
+        c.beginPath(); c.ellipse(fx, fy, fr * 2.2, fr, 0, 0, Math.PI * 2); c.fill();
+      }
+    }
+    const r1 = seg.p1.screen.w * 1.14, r2 = seg.p2.screen.w * 1.14;
+    if (alt === 0 && seg.p1.screen.w > 30) {
+      c.fillStyle = "rgba(255,255,255,0.26)";
+      for (const sd of [-1, 1]) {
+        const ex = seg.p1.screen.x + sd * r1 * (1.35 + SKY.hash(idx * 1.7 + sd) * 0.5);
+        c.beginPath();
+        c.ellipse(ex, seg.p1.screen.y, seg.p1.screen.w * 0.22,
+                  Math.max(2, seg.p1.screen.w * 0.07), 0, 0, Math.PI * 2);
+        c.fill();
+      }
+    }
+    // Rumble strips.
+    c.fillStyle = zc.rumble[alt];
+    poly2(c, seg.p1.screen.x - r1, seg.p1.screen.y, seg.p1.screen.x + r1, seg.p1.screen.y,
+             seg.p2.screen.x + r2, seg.p2.screen.y, seg.p2.screen.x - r2, seg.p2.screen.y);
+    // Rainbow shortcut ribbon inside the hairpin.
+    if (seg.shortcut) {
+      const hue = (idx * 14 + G.time * 60) % 360;
+      c.fillStyle = `hsl(${hue},85%,62%)`;
+      poly2(c, seg.p1.screen.x + seg.p1.screen.w * 0.5, seg.p1.screen.y,
+               seg.p1.screen.x + seg.p1.screen.w * 1.32, seg.p1.screen.y,
+               seg.p2.screen.x + seg.p2.screen.w * 1.32, seg.p2.screen.y,
+               seg.p2.screen.x + seg.p2.screen.w * 0.5, seg.p2.screen.y);
+    }
+    // Asphalt.
+    c.fillStyle = zc.road[alt];
+    poly2(c, seg.p1.screen.x - seg.p1.screen.w, seg.p1.screen.y,
+             seg.p1.screen.x + seg.p1.screen.w, seg.p1.screen.y,
+             seg.p2.screen.x + seg.p2.screen.w, seg.p2.screen.y,
+             seg.p2.screen.x - seg.p2.screen.w, seg.p2.screen.y);
+    // Glowing edge lines.
+    c.fillStyle = zc.accent;
+    for (const s of [-1, 1]) {
+      const e1 = seg.p1.screen.w * 0.035, e2 = seg.p2.screen.w * 0.035;
+      poly2(c, seg.p1.screen.x + s * seg.p1.screen.w - e1, seg.p1.screen.y,
+               seg.p1.screen.x + s * seg.p1.screen.w + e1, seg.p1.screen.y,
+               seg.p2.screen.x + s * seg.p2.screen.w + e2, seg.p2.screen.y,
+               seg.p2.screen.x + s * seg.p2.screen.w - e2, seg.p2.screen.y);
+    }
+    // Start/finish checkerboard.
+    if (idx < 2) {
+      for (let i = 0; i < 10; i++) {
+        c.fillStyle = (i + idx) % 2 ? "#14141f" : "#ffffff";
+        const fx1 = seg.p1.screen.x + seg.p1.screen.w * (i / 5 - 1);
+        const fx2 = seg.p1.screen.x + seg.p1.screen.w * ((i + 1) / 5 - 1);
+        const gx1 = seg.p2.screen.x + seg.p2.screen.w * (i / 5 - 1);
+        const gx2 = seg.p2.screen.x + seg.p2.screen.w * ((i + 1) / 5 - 1);
+        poly2(c, fx1, seg.p1.screen.y, fx2, seg.p1.screen.y,
+                 gx2, seg.p2.screen.y, gx1, seg.p2.screen.y);
+      }
+    }
+    // Lane dashes.
+    if (alt === 0) {
+      c.fillStyle = "rgba(255,255,255,0.75)";
+      for (const lx of [-0.36, 0.36]) {
+        const d1 = seg.p1.screen.w * 0.016, d2 = seg.p2.screen.w * 0.016;
+        poly2(c, seg.p1.screen.x + lx * seg.p1.screen.w - d1, seg.p1.screen.y,
+                 seg.p1.screen.x + lx * seg.p1.screen.w + d1, seg.p1.screen.y,
+                 seg.p2.screen.x + lx * seg.p2.screen.w + d2, seg.p2.screen.y,
+                 seg.p2.screen.x + lx * seg.p2.screen.w - d2, seg.p2.screen.y);
+      }
+    }
+    // Boost pads: pulsing teal chevrons.
+    for (const pad of seg.pads) {
+      const pulse = 0.65 + 0.35 * Math.sin(G.time * 7 + idx);
+      c.fillStyle = `rgba(55,224,212,${pulse})`;
+      const cx1 = seg.p1.screen.x + pad.x * seg.p1.screen.w;
+      const cx2 = seg.p2.screen.x + pad.x * seg.p2.screen.w;
+      const pw1 = seg.p1.screen.w * 0.34, pw2 = seg.p2.screen.w * 0.34;
+      poly2(c, cx1 - pw1, seg.p1.screen.y, cx1 + pw1, seg.p1.screen.y,
+               cx2 + pw2, seg.p2.screen.y, cx2 - pw2, seg.p2.screen.y);
+      c.fillStyle = "rgba(255,255,255,0.9)";
+      poly2(c, cx1 - pw1 * 0.55, seg.p1.screen.y, cx1, seg.p1.screen.y - (seg.p1.screen.y - seg.p2.screen.y) * 0.7,
+               cx1 + pw1 * 0.55, seg.p1.screen.y, cx1, seg.p1.screen.y - (seg.p1.screen.y - seg.p2.screen.y) * 0.35);
+    }
+    // Fog toward the horizon.
+    const fogAmt = Math.pow(n / SKY.DRAW_DIST, 2.1) * 0.82;
+    if (fogAmt > 0.02) {
+      c.fillStyle = zc.fog + fogAmt.toFixed(3) + ")";
+      c.fillRect(0, seg.p2.screen.y, w, seg.p1.screen.y - seg.p2.screen.y);
+    }
+    maxY = seg.p1.screen.y;
+    drawables.push({ seg, idx, n });
+  }
+
+  // --------------------------------------------- sprites/karts far→near
+  const place = (progress, lateral) => {
+    // Screen position for anything at a world progress + lateral offset,
+    // via the segment it sits in. Returns null when behind/too far.
+    const rel = progress - p.progress;
+    if (rel < -1400 || rel > SKY.DRAW_DIST * SKY.SEG_LEN) return null;
+    const segIdx = Math.floor(progress / SKY.SEG_LEN);
+    const seg = track.segs[((segIdx % track.N) + track.N) % track.N];
+    if (seg.hidden) return null;
+    const pct = (progress - segIdx * SKY.SEG_LEN) / SKY.SEG_LEN;
+    const sx = SKY.lerp(seg.p1.screen.x, seg.p2.screen.x, pct) +
+               lateral * SKY.lerp(seg.p1.screen.w, seg.p2.screen.w, pct);
+    const sy = SKY.lerp(seg.p1.screen.y, seg.p2.screen.y, pct);
+    const scale = SKY.lerp(seg.p1.screen.scale, seg.p2.screen.scale, pct);
+    return { x: sx, y: sy, scale, clip: seg.clip, seg };
+  };
+  G._place = place;
+
+  for (let di = drawables.length - 1; di >= 0; di--) {
+    const { seg, idx } = drawables[di];
+    const roadHalf = seg.p1.screen.w;
+    c.save();
+    c.beginPath(); c.rect(0, 0, w, seg.clip); c.clip();
+    // Roadside sprites.
+    for (const sp of seg.sprites) {
+      const sx = seg.p1.screen.x + sp.offset * roadHalf;
+      if (sp.type === "gantry" || sp.type === "gate" || sp.type === "lanternString") {
+        const label = sp.type === "gantry" ? "★ SKYFALL ISLES GP ★"
+          : SKY.ZONES[seg.zone].name.toUpperCase();
+        SKY.drawArch(c, sp.type, seg.p1.screen.x, seg.p1.screen.y, roadHalf,
+                     sp.seed, G.time, seg.zone, label);
+      } else {
+        const typeScale = { balloon: 0.5, island: 0.62, stand: 0.78, cloud: 0.55,
+          chevron: 0.68, waterfall: 1.05, house: 0.9 }[sp.type] || 1;
+        const size = seg.p1.screen.scale * 980 * sp.scale * typeScale * (w / 2);
+        SKY.drawSprite(c, sp.type, sx, seg.p1.screen.y, size, sp.seed, G.time, seg.zone);
+      }
+    }
+    // Item boxes (only on their home segment to avoid doubles).
+    if (seg.boxes.length && idx % 46 === 30 % 46 || (seg.boxes.length && seg.boxes[0].home === idx)) {
+      for (const box of seg.boxes) {
+        if (box.timer > 0) continue;
+        const bx = seg.p1.screen.x + box.x * roadHalf;
+        SKY.drawItemBox(c, bx, seg.p1.screen.y, Math.min(96, roadHalf * 0.27), box.seed, G.time);
+      }
+    }
+    c.restore();
+  }
+
+  // Bananas, rockets, particles, rival karts — sorted far to near.
+  const ents = [];
+  for (const b of G.bananas) ents.push({ p: b.progress, kind: "banana", o: b });
+  for (const r of G.rockets) ents.push({ p: r.progress, kind: "rocket", o: r });
+  for (const k of G.karts) if (!k.isPlayer) ents.push({ p: k.progress, kind: "kart", o: k });
+  for (const pt of G.particles) ents.push({ p: pt.progress, kind: "particle", o: pt });
+  ents.sort((a, b) => b.p - a.p);
+  for (const e of ents) {
+    const o = e.o;
+    const pos = place(e.p, o.x);
+    if (!pos) continue;
+    c.save();
+    c.beginPath(); c.rect(0, 0, w, pos.clip); c.clip();
+    if (e.kind === "kart") {
+      const kw = pos.scale * 920 * (w / 2) * 0.92;
+      if (kw > 7) {
+        const spin = o.spinT > 0 ? Math.sin(G.time * 22) * 0.5 : 0;
+        SKY.drawKart(c, pos.x, pos.y, kw, o, {
+          time: G.time, steer: o.steerVis, name: true,
+          tilt: spin + (o.driftDir ? -o.driftDir * 0.16 : o.steerVis * 0.05),
+          flame: o.boostT > 0 ? 1 : 0,
+          shield: o.shieldT > 0, star: o.starT > 0,
+        });
+      }
+    } else if (e.kind === "banana") {
+      SKY.drawBanana(c, pos.x, pos.y, pos.scale * 620 * (w / 2), G.time);
+    } else if (e.kind === "rocket") {
+      SKY.drawRocket(c, pos.x, pos.y, pos.scale * 540 * (w / 2), G.time);
+    } else {
+      const r = Math.max(1.4, pos.scale * o.size * (w / 2) * 0.5);
+      c.globalAlpha = Math.min(1, o.life * 2.2);
+      c.fillStyle = o.color;
+      c.beginPath();
+      c.arc(pos.x, pos.y - o.y * pos.scale * (h / 2), r, 0, Math.PI * 2);
+      c.fill();
+      c.globalAlpha = 1;
+    }
+    c.restore();
+  }
+
+  // ------------------------------------------------------------ player
+  const speedRatio = Math.abs(p.speed) / 7000;
+  const bounce = Math.sin(G.time * 21) * speedRatio * 3.2 +
+                 (p.offroad && p.speed > 1200 ? Math.sin(G.time * 47) * 4 : 0);
+  const kartW = w * 0.265;
+  const kartX = w / 2 + p.steerVis * w * 0.012 + shakeX;
+  const kartY = h * 0.962 + bounce + shakeY;
+  const spin = p.spinT > 0 ? Math.sin(G.time * 22) * 0.55 : 0;
+  SKY.drawKart(c, kartX, kartY, kartW, p, {
+    time: G.time, steer: p.steerVis,
+    tilt: spin + (p.driftDir ? -p.driftDir * 0.17 : p.steerVis * 0.055),
+    flame: p.boostT > 0 ? 1 : p.draft > 0.4 ? 0.35 : 0,
+    shield: p.shieldT > 0, star: p.starT > 0,
+    brake: G.humanInput && G.humanInput.brake > 0,
+  });
+
+  // Drift sparks streaming off the player's rear tyres (screen space,
+  // so they read even though the tyres are beside the camera).
+  if (p.driftDir !== 0 && G.state === "race") {
+    const col = p.driftCharge > 1.5 ? "#ffd23f"
+      : p.driftCharge > 0.8 ? "#ff6ec7" : "#5cc8ff";
+    c.save();
+    for (let i = 0; i < 34; i++) {
+      const ph = (G.time * 2.6 + SKY.hash(i * 7.3)) % 1;
+      const side = i % 2 ? 1 : -1;
+      const sx = kartX + side * kartW * 0.38 - p.driftDir * ph * kartW * 0.55 +
+                 (SKY.hash(i * 3.1) - 0.5) * 26;
+      const sy = kartY - kartW * 0.04 + ph * kartW * 0.16 -
+                 Math.sin(ph * Math.PI) * kartW * 0.13;
+      c.globalAlpha = 1 - ph;
+      c.fillStyle = i % 4 ? col : "#ffffff";
+      c.beginPath();
+      c.arc(sx, sy, 2 + (1 - ph) * 4.2, 0, Math.PI * 2);
+      c.fill();
+    }
+    c.restore();
+  }
+  // Slipstream / boost speed streaks.
+  const streakAmt = Math.max(p.draft, G.fovKick * 0.8, speedRatio > 1.12 ? 0.7 : 0);
+  if (streakAmt > 0.08 && G.state === "race") {
+    c.save();
+    c.strokeStyle = `rgba(210,245,255,${0.5 * streakAmt})`;
+    c.lineWidth = 2.4; c.lineCap = "round";
+    for (let i = 0; i < 26; i++) {
+      const a = SKY.hash(i * 9.4 + Math.floor(G.time * 9)) * Math.PI * 2;
+      const r0 = h * (0.34 + SKY.hash(i * 3.3 + Math.floor(G.time * 9)) * 0.3);
+      const len = h * 0.07 * streakAmt + 14;
+      const cx0 = w / 2 + Math.cos(a) * r0 * 1.5, cy0 = h * 0.55 + Math.sin(a) * r0;
+      c.beginPath();
+      c.moveTo(cx0, cy0);
+      c.lineTo(cx0 + Math.cos(a) * len * 1.5, cy0 + Math.sin(a) * len);
+      c.stroke();
+    }
+    c.restore();
+  }
+  // Confetti (finish).
+  for (const cf of G.confetti) {
+    c.save();
+    c.translate(cf.x * w, cf.y * h);
+    c.rotate(cf.rot);
+    c.fillStyle = cf.color;
+    c.fillRect(-cf.size / 2, -cf.size / 4, cf.size, cf.size / 2);
+    c.restore();
+  }
+  // Vignette.
+  const vg = c.createRadialGradient(w / 2, h * 0.55, h * 0.42, w / 2, h * 0.55, h * 0.95);
+  vg.addColorStop(0, "rgba(10,4,36,0)");
+  vg.addColorStop(1, "rgba(10,4,36,0.34)");
+  c.fillStyle = vg;
+  c.fillRect(0, 0, w, h);
+};
+
+function project(p, camX, camY, camZ, w, h, camDepth, effZ) {
+  p.camera = p.camera || {};
+  p.camera.x = (p.world.x || 0) - camX;
+  p.camera.y = (p.world.y || 0) - camY;
+  p.camera.z = effZ - camZ;
+  p.screen.scale = camDepth / Math.max(1, p.camera.z);
+  p.screen.x = Math.round(w / 2 + p.screen.scale * p.camera.x * w / 2);
+  p.screen.y = Math.round(h / 2 - p.screen.scale * p.camera.y * h / 2);
+  p.screen.w = Math.round(p.screen.scale * SKY.ROAD_W * w / 2);
+}
+
+// Minimap: track outline + live dots, player ringed in gold.
+SKY.drawMinimap = function (c, w, h, G) {
+  c.clearRect(0, 0, w, h);
+  const pad = 12;
+  const X = (u) => pad + u * (w - pad * 2);
+  const Y = (u) => pad + u * (h - pad * 2);
+  c.lineJoin = "round"; c.lineCap = "round";
+  c.strokeStyle = "rgba(10,6,40,0.85)"; c.lineWidth = 9;
+  c.beginPath();
+  G.track.mapPts.forEach(([u, v], i) => i ? c.lineTo(X(u), Y(v)) : c.moveTo(X(u), Y(v)));
+  c.closePath(); c.stroke();
+  c.strokeStyle = "#e8ecf4"; c.lineWidth = 4.5; c.stroke();
+  for (const k of G.karts) {
+    const idx = ((Math.floor(k.progress / SKY.SEG_LEN) % G.track.N) + G.track.N) % G.track.N;
+    const [u, v] = G.track.mapPts[idx];
+    c.fillStyle = k.color;
+    c.beginPath(); c.arc(X(u), Y(v), k.isPlayer ? 5.5 : 4, 0, Math.PI * 2); c.fill();
+    if (k.isPlayer) {
+      c.strokeStyle = "#ffd23f"; c.lineWidth = 2.2; c.stroke();
+    }
+  }
+};

@@ -1,8 +1,9 @@
-// Sunset Cay GP — entrypoint (Node 22, standard library only).
+// Skyfall Isles GP — entrypoint (Node 22, standard library only).
 //
-// The game is the static site under game/: a pseudo-3D kart racer round a
-// tropical island at golden hour — eight karts, three laps, drift-boost,
-// item boxes and a causeway shortcut, all drawn and synthesized in code
+// The game is the static site under game/: a pseudo-3D kart racer round
+// floating islands above a sea of clouds — ten karts, three laps,
+// drift-boost, slipstreaming, items and a rainbow shortcut, all drawn
+// and synthesized in code
 // with no network requests. This program hands the entry in: it copies
 // game/ and screenshots/ beside this file into /output and writes
 // /output/dossier.json with the vendored make.fun library, so the judge
@@ -40,7 +41,7 @@ const caps: DossierCaps = {
 
 try {
   writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
-  console.log('Sunset Cay GP: game/, screenshots/ and dossier.json written to ' + out);
+  console.log('Skyfall Isles GP: game/, screenshots/ and dossier.json written to ' + out);
 } catch (err) {
   if (err instanceof DossierError) {
     console.error('dossier refused: ' + err.message);

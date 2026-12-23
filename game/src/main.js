@@ -1,394 +1,371 @@
-// main.js — Sunset Cay GP boot, input (keyboard / mouse / touch), game
-// states (countdown, race, finish, menu), HUD, demo driver handover,
-// screenshot staging (?shot=cover|start|play|finish) and self-test hooks.
-'use strict';
-(function () {
-  const T = window.KART.track;
-  const canvas = document.getElementById('game');
-  const minimap = document.getElementById('minimap');
-  const sprites = window.KART.sprites.buildSprites();
-  const renderer = window.KART.render.createRenderer(canvas, sprites);
-  const audio = window.KART.audio.makeAudio();
-  const segs = T.buildTrack();
-  const outline = T.trackOutline(segs);
-  const rng = T.mulberry(987654321);
+// Skyfall Isles GP — boot, input, HUD, game states, screenshot staging.
+//
+// The race starts the moment the page loads: a demo driver holds the
+// wheel (so the game always looks alive, screenshots included) and the
+// first keypress, mouse move or touch hands control to the player.
+// ?shot=cover|start|play|finish stages a deterministic moment for the
+// entry screenshots; window.__kart exposes the sim for headless tests.
+"use strict";
+window.SKY = window.SKY || {};
 
-  const el = {};
-  for (const id of ['pos', 'lap', 'timer', 'bestLap', 'standings', 'msg', 'count',
-    'itemBox', 'itemIcon', 'itemName', 'speed', 'driftFill', 'demoBanner',
-    'menu', 'finish', 'finishTitle', 'finishSub', 'podium', 'soundBtn']) {
-    el[id] = document.getElementById(id);
+const $ = (id) => document.getElementById(id);
+const canvas = $("game"), ctx = canvas.getContext("2d");
+const minimap = $("minimap"), mmCtx = minimap.getContext("2d");
+let W = 1280, H = 854;
+
+function resize() {
+  const dpr = Math.min(1.6, window.devicePixelRatio || 1);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resize);
+resize();
+
+const track = SKY.buildTrack();
+let G = SKY.newRace(track);
+const keys = {};
+let mouseSteer = null, touchSteer = 0, touchGas = false, touchBrake = false,
+    touchDrift = false;
+let paused = false, menuOpen = false;
+
+function takeWheel() {
+  if (!G.human && G.state !== "finish") {
+    G.human = true;
+    $("demoBanner").style.display = "none";
+    SKY.setMsg(G, "🏎️ YOU'RE DRIVING!", "#7fe8a8", 1.4);
   }
-
-  const ITEM_UI = {
-    turbo: ['⚡', 'TURBO'], banana: ['🍌', 'BANANA'],
-    shield: ['🛡️', 'SHIELD'], rocket: ['🚀', 'ROCKET']
+}
+window.addEventListener("keydown", (e) => {
+  if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "].includes(e.key))
+    e.preventDefault();
+  takeWheel();
+  keys[e.key.toLowerCase()] = true;
+  if (e.key.toLowerCase() === "e") SKY.useItem(G, G.player);
+  if (e.key.toLowerCase() === "p") togglePause();
+  if (e.key.toLowerCase() === "m") toggleMenu();
+  if (e.key.toLowerCase() === "r") restart();
+});
+window.addEventListener("keyup", (e) => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener("mousemove", (e) => {
+  mouseSteer = SKY.clamp((e.clientX / W - 0.5) * 2.4, -1, 1);
+});
+canvas.addEventListener("mousedown", () => { takeWheel(); SKY.useItem(G, G.player); });
+canvas.addEventListener("touchstart", () => takeWheel(), { passive: true });
+document.querySelectorAll("#touch button").forEach((btn) => {
+  const k = btn.dataset.k;
+  const on = (e) => {
+    e.preventDefault(); takeWheel();
+    if (k === "left") touchSteer = -1;
+    if (k === "right") touchSteer = 1;
+    if (k === "up") touchGas = true;
+    if (k === "down") touchBrake = true;
+    if (k === "drift") touchDrift = true;
+    if (k === "item") SKY.useItem(G, G.player);
   };
-  const RACERS = window.KART.sprites.RACERS;
+  const off = () => {
+    if (k === "left" && touchSteer < 0) touchSteer = 0;
+    if (k === "right" && touchSteer > 0) touchSteer = 0;
+    if (k === "up") touchGas = false;
+    if (k === "down") touchBrake = false;
+    if (k === "drift") touchDrift = false;
+  };
+  btn.addEventListener("touchstart", on, { passive: false });
+  btn.addEventListener("touchend", off);
+  btn.addEventListener("mousedown", on);
+  btn.addEventListener("mouseup", off);
+});
 
-  let race = null;
-  let mode = 'countdown';           // countdown | race | finish
-  let countT = 0, lastCountShown = 9;
-  let paused = false, menuOpen = false;
-  let humanDriving = false;
-  let shotFrozen = false;           // staged screenshot: hold the composition
-  let view = { time: 0, skyOff: 0, hillOff: 0, confetti: [], hidePlayer: false };
-  let msgUntil = 0, standingsAt = 0;
+function humanInput() {
+  let steer = 0;
+  if (keys["a"] || keys["arrowleft"]) steer -= 1;
+  if (keys["d"] || keys["arrowright"]) steer += 1;
+  if (steer === 0 && touchSteer) steer = touchSteer;
+  if (steer === 0 && mouseSteer !== null && (keys["w"] || keys["arrowup"]))
+    steer = mouseSteer;
+  return {
+    steer,
+    throttle: (keys["w"] || keys["arrowup"] || touchGas) ? 1 : 0,
+    brake: (keys["s"] || keys["arrowdown"] || touchBrake) ? 1 : 0,
+    drift: !!(keys[" "] || keys["shift"] || touchDrift),
+  };
+}
 
-  const keys = {};
-  const touch = {};
-  let mouseSteer = 0, mouseSteerAt = -99, itemQueued = false;
+function togglePause() {
+  if (G.state === "finish") return;
+  paused = !paused;
+  $("pauseBtn").textContent = paused ? "▶ Resume" : "❚❚ Pause";
+}
+function toggleMenu() {
+  menuOpen = !menuOpen;
+  $("menu").classList.toggle("show", menuOpen);
+}
+function restart() {
+  const human = G.human;
+  G = SKY.newRace(track);
+  G.human = human;
+  paused = false; menuOpen = false;
+  $("menu").classList.remove("show");
+  $("finish").classList.remove("show");
+  $("pauseBtn").textContent = "❚❚ Pause";
+  if (human) $("demoBanner").style.display = "none";
+}
+$("menuBtn").onclick = toggleMenu;
+$("pauseBtn").onclick = togglePause;
+$("restartBtn").onclick = restart;
+$("resumeBtn").onclick = toggleMenu;
+$("menuRestartBtn").onclick = restart;
+$("againBtn").onclick = restart;
+$("soundBtn").onclick = () => {
+  const on = SKY.Audio.toggle();
+  $("soundBtn").textContent = on ? "🔊 Sound" : "🔇 Sound";
+};
 
-  function fmtTime(t) {
-    if (!t && t !== 0) return '—';
-    const m = Math.floor(t / 60), s = t - m * 60;
-    return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+// ------------------------------------------------------------ finish card
+SKY.onFinish = function (G, pos) {
+  const order = G.finishOrder;
+  const titles = ["🏆 YOU WIN!", "🥈 SO CLOSE!", "🥉 PODIUM!", "🏁 FINISH!"];
+  $("finishTitle").textContent = titles[Math.min(pos - 1, 3)];
+  $("finishSub").innerHTML =
+    `Skyfall Isles GP · <b>${pos}${["st", "nd", "rd"][pos - 1] || "th"} of 10</b> · ` +
+    `time ${fmtTime(G.player.finishT)} · best lap ${fmtTime(G.player.bestLap)}`;
+  // Podium steps for the top three.
+  const pod = [order[1], order[0], order[2]];
+  const heights = [54, 82, 38], medals = ["🥈", "🥇", "🥉"];
+  $("podium").innerHTML = pod.map((k, i) => `
+    <div class="podCol">
+      <div class="podKart" style="background:${k.color};color:#fff;text-shadow:0 1px 4px rgba(0,0,0,.75)">${k.number}</div>
+      <div class="podName">${medals[i]} ${k.name}</div>
+      <div class="podStep" style="height:${heights[i]}px">${[2, 1, 3][i]}</div>
+    </div>`).join("");
+  $("rows").innerHTML = order.map((k, i) => `
+    <div class="${k.isPlayer ? "me" : ""}">
+      <span class="dot" style="background:${k.color}"></span>${i + 1}. ${k.name}
+      <span class="time">${k.finished ? fmtTime(k.finishT)
+        : "+" + Math.max(0.1, (G.player.progress - k.progress) / 6200).toFixed(1) + "s"}</span>
+    </div>`).join("");
+  setTimeout(() => $("finish").classList.add("show"), 650);
+};
+
+function fmtTime(t) {
+  if (!t || t <= 0) return "—";
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return `${m}:${s.toFixed(1).padStart(4, "0")}`;
+}
+
+// ------------------------------------------------------------ HUD
+let hudTick = 0, lastItem = undefined;
+function updateHud() {
+  const p = G.player;
+  const order = SKY.standings(G);
+  const pos = order.indexOf(p) + 1;
+  $("pos").innerHTML = `${pos}<small>/10</small>`;
+  $("lap").textContent = `LAP ${p.lap}/${SKY.LAPS}`;
+  $("timer").textContent = fmtTime(G.raceT);
+  $("bestLap").textContent = p.bestLap ? "BEST " + fmtTime(p.bestLap) : "";
+  $("speed").textContent = Math.round(Math.abs(p.speed) / 7000 * 134);
+  $("driftFill").style.width =
+    Math.min(100, p.driftCharge / 2.2 * 100) + "%";
+  $("driftLabel").textContent = p.draft > 0.25 ? "💨 SLIPSTREAM!"
+    : p.driftCharge > 1.5 ? "✨ GOLD — RELEASE!"
+    : p.driftDir ? "DRIFTING…" : "DRIFT BOOST";
+  if (p.item !== lastItem) {
+    lastItem = p.item;
+    $("itemIcon").textContent = p.item ? SKY.ITEMS[p.item].icon : "·";
+    $("itemName").textContent = p.item ? SKY.ITEMS[p.item].label : "NO ITEM";
+    const box = $("itemBox");
+    box.classList.remove("pop"); void box.offsetWidth; box.classList.add("pop");
   }
-  function ordinal(n) {
-    return n + (n === 1 ? 'st' : n === 2 ? 'nd' : n === 3 ? 'rd' : 'th');
-  }
-
-  function showMsg(text, seconds) {
-    el.msg.textContent = text;
-    el.msg.style.opacity = '1';
-    msgUntil = view.time + (seconds || 1.6);
-  }
-
-  function newRace() {
-    race = window.KART.race.createRace(segs, rng);
-    mode = 'countdown';
-    countT = 0; lastCountShown = 9;
-    paused = false; menuOpen = false;
-    view.confetti = [];
-    el.finish.classList.remove('show');
-    el.menu.classList.remove('show');
-    el.count.textContent = '';
-    updateHud(true);
-  }
-
-  function spawnConfetti() {
-    const colors = ['#ffd23f', '#ff5d8f', '#14b8a6', '#38bdf8', '#ff8a5c', '#a78bfa'];
-    for (let i = 0; i < 150; i++) {
-      view.confetti.push({
-        x: Math.random() * canvas.clientWidth,
-        y: -30 - Math.random() * canvas.clientHeight * 0.55,
-        vx: (Math.random() - 0.5) * 46, vy: 90 + Math.random() * 150,
-        rot: Math.random() * 6.28, vr: (Math.random() - 0.5) * 9,
-        s: 8 + Math.random() * 9, color: colors[i % colors.length]
-      });
-    }
-  }
-
-  function handleEvents() {
-    for (const ev of race.events) {
-      if (ev.type === 'pickup') { audio.pickup(); el.itemBox.classList.remove('pop'); void el.itemBox.offsetWidth; el.itemBox.classList.add('pop'); }
-      else if (ev.type === 'itemReady') showMsg(ITEM_UI[ev.data.item][0] + ' ' + ITEM_UI[ev.data.item][1] + '!', 1.1);
-      else if (ev.type === 'boost') { audio.boost(); showMsg(ev.data.tier >= 2 ? '🔥 GOLD DRIFT BOOST!' : '💨 BOOST!', 1.1); }
-      else if (ev.type === 'pad') { audio.boost(); showMsg('⚡ BOOST PAD!', 0.9); }
-      else if (ev.type === 'driftTier') { if (ev.data.tier === 2) showMsg('✨ GOLD SPARKS — RELEASE!', 0.9); }
-      else if (ev.type === 'spin') { audio.spin(); showMsg('🍌 SPUN OUT!', 1.5); }
-      else if (ev.type === 'rivalSpin') showMsg(ev.data.name + ' spun out!', 1.2);
-      else if (ev.type === 'rocketHit') showMsg('🚀 ' + ev.data.name + ' got rocketed!', 1.4);
-      else if (ev.type === 'rocket') audio.rocket();
-      else if (ev.type === 'shield') showMsg('🛡️ SHIELD UP!', 1.1);
-      else if (ev.type === 'shieldBlock') { audio.bump(); showMsg('🛡️ SHIELD BLOCKED IT!', 1.4); }
-      else if (ev.type === 'bump') audio.bump();
-      else if (ev.type === 'causeway') showMsg('🌊 CAUSEWAY SHORTCUT!', 1.5);
-      else if (ev.type === 'lap') { audio.lap(); showMsg('🏁 LAP ' + ev.data.lap + ' / ' + T.LAPS, 1.6); }
-      else if (ev.type === 'finalLap') { audio.lap(); showMsg('🔔 FINAL LAP!', 1.9); }
-      else if (ev.type === 'finish') onFinish(ev.data.place);
-    }
-    race.events.length = 0;
-  }
-
-  function onFinish(place) {
-    mode = 'finish';
-    audio.fanfare();
-    spawnConfetti();
-    const p = race.player;
-    el.finishTitle.textContent = place === 1 ? '🏆 YOU WIN!' : '🏁 ' + ordinal(place).toUpperCase() + ' PLACE';
-    el.finishSub.textContent = 'Sunset Cay GP · total ' + fmtTime(p.finishT) +
-      ' · best lap ' + fmtTime(p.bestLap);
-    renderPodium();
-    setTimeout(function () { el.finish.classList.add('show'); }, 650);
-  }
-
-  function renderPodium() {
-    const order = race.standings();
-    el.podium.innerHTML = order.map(function (k, i) {
-      const medal = i === 0 ? '🥇' : i === 1 ? '🥈' : i === 2 ? '🥉' : (i + 1) + '.';
-      const time = k.finished ? fmtTime(k.finishT)
-        : '+' + Math.max(0, (T.LAPS * race.trackLen - k.totalZ) / 9500).toFixed(1) + 's';
-      return '<div class="' + (k.isPlayer ? 'me' : '') + '">' + medal +
-        ' <span class="dot" style="background:' + RACERS[k.idx].body + '"></span>' +
-        k.name + '<span class="time">' + time + '</span></div>';
-    }).join('');
-  }
-
-  function updateHud(force) {
-    const p = race.player;
-    const order = race.standings();
-    const place = order.indexOf(p) + 1;
-    el.pos.innerHTML = place + '<small>/8</small>';
-    el.lap.textContent = 'LAP ' + p.lap + '/' + T.LAPS;
-    el.timer.textContent = fmtTime(race.raceT);
-    el.bestLap.textContent = p.bestLap ? 'BEST ' + fmtTime(p.bestLap) : '';
-    el.speed.textContent = String(Math.round(Math.abs(p.speed) / 12000 * 132));
-    el.driftFill.style.width = Math.min(100, p.driftCharge / 1.15 * 100) + '%';
-    if (p.itemRollT > 0) {
-      const icons = ['⚡', '🍌', '🛡️', '🚀'];
-      el.itemIcon.textContent = icons[Math.floor(view.time * 14) % 4];
-      el.itemName.textContent = '···';
-    } else if (p.item) {
-      el.itemIcon.textContent = ITEM_UI[p.item][0];
-      el.itemName.textContent = ITEM_UI[p.item][1];
-    } else {
-      el.itemIcon.textContent = '·';
-      el.itemName.textContent = 'NO ITEM';
-    }
-    el.demoBanner.style.display = humanDriving ? 'none' : 'block';
-    if (force || view.time - standingsAt > 0.16) {
-      standingsAt = view.time;
-      const leader = order[0];
-      el.standings.innerHTML = order.map(function (k, i) {
-        const gap = i === 0 ? '' :
-          '<span class="gap">+' + ((leader.totalZ - k.totalZ) / 10500).toFixed(1) + '</span>';
-        return '<div class="' + (k.isPlayer ? 'me' : '') + '">' + (i + 1) +
-          ' <span class="dot" style="background:' + RACERS[k.idx].body + '"></span>' +
-          k.name + gap + '</div>';
-      }).join('');
-      if (mode === 'finish') renderPodium();
-    }
-    if (view.time > msgUntil) el.msg.style.opacity = '0';
-  }
-
-  function readInput() {
-    if (!humanDriving) return race.demoInput();
-    const input = {
-      left: !!(keys.ArrowLeft || keys.KeyA || touch.left),
-      right: !!(keys.ArrowRight || keys.KeyD || touch.right),
-      up: !!(keys.ArrowUp || keys.KeyW || touch.up),
-      down: !!(keys.ArrowDown || keys.KeyS || touch.down),
-      drift: !!(keys.Space || keys.ShiftLeft || keys.ShiftRight || touch.drift),
-      itemPressed: itemQueued || !!touch.itemPressed
-    };
-    if (!input.left && !input.right && view.time - mouseSteerAt < 2.5) {
-      if (mouseSteer < -0.22) input.left = true;
-      else if (mouseSteer > 0.22) input.right = true;
-    }
-    itemQueued = false; touch.itemPressed = false;
-    return input;
-  }
-
-  function takeWheel() {
-    if (!humanDriving) {
-      humanDriving = true;
-      showMsg('🏎️ YOU HAVE THE WHEEL!', 1.4);
-    }
-  }
-
-  function step(dt) {
-    view.time += dt;
-    if (shotFrozen) {
-      for (const c of view.confetti) {
-        c.x += c.vx * dt; c.y += c.vy * dt; c.rot += c.vr * dt;
-        if (c.y > canvas.clientHeight + 30) { c.y = -30; c.x = Math.random() * canvas.clientWidth; }
-      }
-      updateHud(false);
-      return;
-    }
-    if (mode === 'countdown') {
-      countT += dt;
-      const shown = countT < 0.9 ? 3 : countT < 1.8 ? 2 : countT < 2.7 ? 1 : 0;
-      if (shown !== lastCountShown) {
-        lastCountShown = shown;
-        el.count.textContent = shown === 0 ? 'GO!' : String(shown);
-        audio.beep(shown === 0);
-        if (shown === 0) {
-          mode = 'race';
-          setTimeout(function () { el.count.textContent = ''; }, 750);
-        }
-      }
-      race.player.steerVis *= 0.9;
-    } else {
-      race.update(dt, readInput());
-      handleEvents();
-    }
-    const p = race.player;
-    const seg = race.segAt(p.totalZ);
-    const speedPct = p.speed / 12000;
-    view.skyOff += seg.curve * speedPct * dt * 16;
-    view.hillOff += seg.curve * speedPct * dt * 52;
-    audio.engine(Math.abs(speedPct), p.drifting, p.boostT > 0);
-    for (const c of view.confetti) {
-      c.x += c.vx * dt + Math.sin(view.time * 3 + c.rot) * 22 * dt;
-      c.y += c.vy * dt; c.rot += c.vr * dt;
-      if (c.y > canvas.clientHeight + 30) { c.y = -30; c.x = Math.random() * canvas.clientWidth; }
-    }
-    updateHud(false);
-  }
-
-  let lastTs = 0;
-  function frame(ts) {
-    requestAnimationFrame(frame);
-    const dt = Math.min(0.05, lastTs ? (ts - lastTs) / 1000 : 0.016);
-    lastTs = ts;
-    if (!paused && !menuOpen) step(dt);
-    renderer.draw(race, view);
-    renderer.drawMinimap(minimap, race, outline);
-  }
-
-  // --- input wiring ---------------------------------------------------------
-  window.addEventListener('keydown', function (e) {
-    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code))
-      e.preventDefault();
-    keys[e.code] = true;
-    if (e.code === 'KeyP') paused = !paused;
-    else if (e.code === 'KeyR') { takeWheel(); newRace(); }
-    else if (e.code === 'KeyM' || e.code === 'Escape') toggleMenu();
-    else if (e.code === 'KeyE' || e.code === 'Enter') { takeWheel(); itemQueued = true; }
-    else takeWheel();
-  });
-  window.addEventListener('keyup', function (e) { keys[e.code] = false; });
-  canvas.addEventListener('mousemove', function (e) {
-    mouseSteer = (e.clientX / window.innerWidth) * 2 - 1;
-    mouseSteerAt = view.time;
-  });
-  canvas.addEventListener('mousedown', function () { takeWheel(); itemQueued = true; });
-  for (const btn of document.querySelectorAll('#touch button')) {
-    const k = btn.getAttribute('data-k');
-    btn.addEventListener('pointerdown', function (e) {
-      e.preventDefault(); takeWheel();
-      if (k === 'item') touch.itemPressed = true; else touch[k] = true;
+  const msg = $("msg");
+  if (G.msgT > 0) {
+    msg.textContent = G.msg;
+    msg.style.color = G.msgColor;
+    msg.style.opacity = Math.min(1, G.msgT * 2.4);
+  } else msg.style.opacity = 0;
+  const count = $("count");
+  if (G.state === "countdown") {
+    const n = Math.ceil(G.countT - 0.6);
+    count.textContent = n > 0 ? n : "GO!";
+    count.style.display = "block";
+    $("lights").style.display = "flex";
+    [...$("lights").children].forEach((el, i) => {
+      el.className = "light" + (i < 4 - Math.max(0, n) ? " on" : "");
     });
-    btn.addEventListener('pointerup', function () { touch[k] = false; });
-    btn.addEventListener('pointerleave', function () { touch[k] = false; });
+  } else {
+    count.style.display = "none";
+    $("lights").style.display = "none";
   }
-  function toggleMenu() {
-    menuOpen = !menuOpen;
-    el.menu.classList.toggle('show', menuOpen);
+  if (++hudTick % 6 === 0) {
+    $("standings").innerHTML = order.map((k, i) => {
+      const gap = i === 0 ? "" :
+        "+" + ((order[0].progress - k.progress) / 6300).toFixed(1);
+      return `<div class="${k.isPlayer ? "me" : ""}">${i + 1}` +
+        `<span class="dot" style="background:${k.color}"></span>${k.name}` +
+        `<span class="gap">${gap}</span></div>`;
+    }).join("");
+    SKY.drawMinimap(mmCtx, minimap.width, minimap.height, G);
+    const seg = SKY.segAt(track, p.progress);
+    $("zone").textContent = "✦ " + SKY.ZONES[seg.zone].name;
   }
-  document.getElementById('menuBtn').addEventListener('click', toggleMenu);
-  document.getElementById('resumeBtn').addEventListener('click', function () { takeWheel(); toggleMenu(); });
-  document.getElementById('menuRestartBtn').addEventListener('click', function () { takeWheel(); newRace(); });
-  document.getElementById('pauseBtn').addEventListener('click', function () { paused = !paused; });
-  document.getElementById('restartBtn').addEventListener('click', function () { takeWheel(); newRace(); });
-  document.getElementById('againBtn').addEventListener('click', function () { takeWheel(); newRace(); });
-  el.soundBtn.addEventListener('click', function () {
-    const on = audio.toggle();
-    el.soundBtn.textContent = on ? '🔊 Sound' : '🔇 Sound';
-  });
-  window.addEventListener('resize', renderer.resize);
+}
 
-  // --- screenshot staging + self-test hooks ---------------------------------
-  function seedSparks(base, x, colors, count) {
-    for (let i = 0; i < count; i++) {
-      race.particles.push({
-        z: base - 140 + Math.random() * 820,
-        x: x + (Math.random() - 0.5) * 1.05,
-        y: 24 + Math.random() * 190, vz: 0, vx: 0, vy: 0,
-        life: 9, maxLife: 9, color: colors[i % colors.length],
-        size: 22 + Math.random() * 40
-      });
-    }
-  }
-
-  function stageShot(name) {
-    const p = race.player;
-    shotFrozen = true;
-    humanDriving = true;            // no demo banner in the staged frame
-    if (name === 'start') {
-      mode = 'countdown'; countT = 0.2; lastCountShown = 3;
-      el.count.textContent = '3';
-      p.totalZ -= 1150; p.x = 0.12;   // frame the whole grid + gantry
-      updateHud(true);
-      return;
-    }
-    mode = 'race';
-    el.count.textContent = '';
-    if (name === 'cover') {
-      // Lap 2 on the home straight: gantry + grandstands ahead, pack in
-      // front, boost flames lit, turbo in the item slot.
-      const base = race.trackLen + 1000 * T.SEG_LEN;
-      p.totalZ = base; p.x = -0.18; p.speed = 12400; p.boostT = 2.4;
-      seedSparks(base, p.x, ['#ff9a3f', '#ffd23f', '#ff6ec7'], 26);
-      p.item = 'turbo'; p.lap = 2; p.bestLap = 21.4; p.lapStartT = 0;
-      race.raceT = 33.6;
-      const spots = [[3200, -0.5], [2550, 0.42], [2000, -0.08], [1500, 0.6],
-        [1050, -0.62], [700, 0.3], [-950, 0.58]];
-      race.rivals.forEach(function (r, i) {
-        r.totalZ = base + spots[i][0]; r.x = spots[i][1]; r.speed = 11200;
-      });
-      showMsg('🏁 LAP 2 / 3', 3);
-    } else if (name === 'play') {
-      // Beach run: drifting with gold sparks toward the item boxes,
-      // shield bubble up, banana waiting on the racing line.
-      const base = 702 * T.SEG_LEN;
-      p.totalZ = base; p.x = 0.34; p.speed = 10900;
-      p.drifting = true; p.driftDir = 1; p.driftCharge = 1.3; p.driftTier = 2;
-      p.shieldT = 9; p.item = 'rocket'; p.lap = 1;
-      race.raceT = 14.2;
-      const spots = [[3300, -0.4], [2400, 0.5], [1250, -0.55], [760, 0.15],
-        [-650, -0.5], [-1250, 0.45], [-1900, -0.1]];
-      race.rivals.forEach(function (r, i) {
-        r.totalZ = base + spots[i][0]; r.x = spots[i][1]; r.speed = 10600;
-      });
-      race.bananas.push({ totalZ: base + 2100, x: -0.18, owner: 3, born: 0 });
-      seedSparks(base, p.x, ['#ffd23f', '#ff6ec7', '#7df3ff'], 44);
-      showMsg('✨ GOLD SPARKS — RELEASE!', 3);
-    } else if (name === 'finish') {
-      const base = T.LAPS * race.trackLen + 900;
-      p.totalZ = base; p.x = 0; p.speed = 7200;
-      p.finished = true; p.finishT = 64.8; p.bestLap = 20.9; p.lap = T.LAPS;
-      race.raceT = 64.8; race.finished = true; race.playerPlace = 1;
-      race.rivals.forEach(function (r, i) {
-        r.totalZ = base - 2600 - i * 1900;
-        r.x = (i % 2 ? 0.45 : -0.45); r.speed = 9800;
-        if (i < 2) { r.finished = true; r.finishT = 66.1 + i * 1.7; }
-      });
-      mode = 'finish';
-      el.finishTitle.textContent = '🏆 YOU WIN!';
-      el.finishSub.textContent = 'Sunset Cay GP · total ' + fmtTime(p.finishT) +
-        ' · best lap ' + fmtTime(p.bestLap);
-      renderPodium();
-      el.finish.classList.add('show');
-      spawnConfetti();
-      for (const c of view.confetti) c.y = Math.random() * canvas.clientHeight * 0.8;
-    }
-    updateHud(true);
-  }
-
-  newRace();
-  renderer.resize();
-  const shot = new URLSearchParams(window.location.search).get('shot');
-  if (shot) stageShot(shot);
+// ------------------------------------------------------------ main loop
+let lastT = performance.now();
+function frame(now) {
   requestAnimationFrame(frame);
+  let dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  if (!paused && !menuOpen) {
+    if (G.frozen) {
+      G.time += dt;
+      if (G.msgT > 0) G.msgT -= dt;
+      for (const cf of G.confetti) {
+        cf.y += cf.vy * dt; cf.rot += cf.vr * dt;
+        if (cf.y > 1.05) cf.y = -0.05;
+      }
+    } else {
+      const input = humanInput();
+      G.humanInput = input;
+      // Fixed substeps keep physics identical at any refresh rate.
+      let remain = dt;
+      while (remain > 0) {
+        const step = Math.min(remain, 1 / 120);
+        SKY.stepRace(G, step, input);
+        remain -= step;
+      }
+    }
+  }
+  SKY.render(ctx, W, H, G);
+  updateHud();
+  const p = G.player;
+  SKY.Audio.update(Math.abs(p.speed) / 7000, p.driftDir !== 0, G.state === "race");
+}
 
-  window.__kart = {
-    get state() { return mode; },
-    raceT: function () { return race.raceT; },
-    standings: function () {
-      return race.standings().map(function (k) {
-        return {
-          short: k.name, lap: k.isPlayer ? k.lap :
-            Math.min(T.LAPS, Math.floor(k.totalZ / race.trackLen) + 1),
-          finished: k.finished, finishT: k.finishT || 0, progress: k.totalZ
-        };
+// ------------------------------------------------------------ shot staging
+// Deterministic, composed moments for the four entry screenshots. The
+// sim is frozen after staging (ambient animation continues), so every
+// shot shows exactly the intended scene with no click needed.
+function stage(name) {
+  const byName = (n) => G.karts.find(k => k.name === n);
+  const place = (kart, progress, x, speed) => {
+    kart.progress = progress; kart.x = x; kart.speed = speed || 6600;
+    kart.lap = SKY.clamp(Math.floor(progress / track.length) + 1, 1, SKY.LAPS);
+  };
+  G.human = true;
+  $("demoBanner").style.display = "none";
+  G.frozen = true;
+
+  if (name === "start") {
+    G.state = "countdown"; G.countT = 3.4; G.raceT = 0;
+    // Grid as set by newRace: gantry and grandstands ahead.
+    SKY.setMsg(G, "", "#fff", 0);
+  } else if (name === "cover") {
+    // Final lap at Rainbow Falls: boosting past YUKI for 2nd, NOVA ahead,
+    // the pack behind, rainbow + waterfalls + balloons in frame.
+    const base = track.length * 2 + (track.marks[2] + 52) * SKY.SEG_LEN;
+    G.state = "race"; G.raceT = 49.6;
+    place(G.player, base, -0.34, 8800);
+    G.player.boostT = 1.2; G.player.item = "rocket";
+    G.player.bestLap = 16.8; G.player.draft = 0.7;
+    place(byName("NOVA"), base + 3400, 0.18);
+    place(byName("YUKI"), base + 1150, 0.52);
+    place(byName("PIP"), base - 1500, -0.72);
+    place(byName("BRAM"), base - 2100, 0.66);
+    place(byName("ZEPH"), base - 3300, -0.2);
+    place(byName("COCO"), base - 4600, 0.4);
+    place(byName("OTTO"), base - 5900, -0.55);
+    place(byName("IVY"), base - 7200, 0.15);
+    place(byName("RUE"), base - 8500, -0.3);
+    SKY.setMsg(G, "🏁 FINAL LAP — GO FOR THE WIN!", "#ffd23f", 99);
+  } else if (name === "play") {
+    // Crystal Canyon drift: gold sparks, shield up, rocket in flight,
+    // item boxes on the line, rivals either side.
+    const base = track.length + (track.marks[1] + 30) * SKY.SEG_LEN;
+    G.state = "race"; G.raceT = 27.8;
+    place(G.player, base, 0.3, 7200);
+    G.player.driftDir = 1; G.player.driftCharge = 1.9;
+    G.player.steerVis = 0.85; G.player.shieldT = 6;
+    G.player.item = "star"; G.player.bestLap = 17.3;
+    place(byName("NOVA"), base + 4200, -0.3);
+    place(byName("ZEPH"), base + 2600, 0.55);
+    place(byName("YUKI"), base + 1350, -0.62);
+    place(byName("COCO"), base - 1250, -0.78);
+    place(byName("PIP"), base - 1900, 0.72);
+    place(byName("BRAM"), base - 3400, -0.25);
+    place(byName("OTTO"), base - 4800, 0.35);
+    place(byName("IVY"), base - 6100, -0.5);
+    place(byName("RUE"), base - 7400, 0.2);
+    G.rockets.push({ progress: base + 2100, x: 0.1, target: byName("ZEPH"), owner: G.player, life: 3 });
+    G.bananas.push({ progress: base + 3000, x: -0.15, owner: byName("YUKI"), age: 2 });
+    for (let i = 0; i < 26; i++)
+      G.particles.push({
+        progress: base - 300 - i * 55, x: 0.3 + (Math.random() - 0.5) * 0.5,
+        y: 30 + Math.random() * 150, vx: -1, vy: 200, life: 0.8,
+        color: i % 3 ? "#ffd23f" : "#ff6ec7", size: 34 + Math.random() * 34,
       });
-    },
-    fastForward: function (seconds) {
-      if (mode === 'countdown') { mode = 'race'; el.count.textContent = ''; }
-      const dt = 1 / 30;
-      for (let t = 0; t < seconds; t += dt) {
-        view.time += dt;
-        race.update(dt, race.demoInput());
-        handleEvents();
-        if (mode === 'finish' && t > 4) {
-          if (race.rivals.every(function (r) { return r.finished; })) break;
+    SKY.setMsg(G, "✨ GOLD SPARKS — RELEASE!", "#ffd23f", 99);
+  } else if (name === "finish") {
+    // Aurora summit victory: podium card over confetti and the pack.
+    const base = track.length * 2 + (track.marks[4] + 20) * SKY.SEG_LEN;
+    G.state = "race"; G.raceT = 52.6;
+    place(G.player, base, 0, 5200);
+    G.player.finished = true; G.player.finishT = 52.6; G.player.bestLap = 16.9;
+    const rest = ["NOVA", "YUKI", "ZEPH", "PIP", "COCO", "BRAM", "IVY", "OTTO", "RUE"];
+    rest.forEach((n, i) => {
+      const k = byName(n);
+      place(k, base - 1700 - i * 1250, [-0.55, 0.5, -0.2, 0.75, -0.8, 0.25, -0.45, 0.6, -0.1][i], 5400);
+      if (i < 2) { k.finished = true; k.finishT = 53.3 + i * 0.9; }
+    });
+    G.state = "finish";
+    G.finishOrder = SKY.standings(G);
+    for (let i = 0; i < 150; i++)
+      G.confetti.push({
+        x: Math.random(), y: Math.random() * 0.85,
+        vx: 0, vy: 0.1 + Math.random() * 0.2,
+        rot: Math.random() * 6.3, vr: (Math.random() - 0.5) * 7,
+        color: ["#ffd23f", "#ff5d8f", "#37e0d4", "#7fe8a8", "#b388ff", "#ffffff"][i % 6],
+        size: 6 + Math.random() * 8,
+      });
+    SKY.onFinish(G, 1);
+    $("finish").classList.add("show");
+    SKY.setMsg(G, "", "#fff", 0);
+  }
+  updateHud();
+}
+
+const shot = new URLSearchParams(location.search).get("shot");
+if (shot) stage(shot);
+requestAnimationFrame(frame);
+
+// Headless test surface: fast-forward the demo race and report.
+window.__kart = {
+  get state() { return G.state; },
+  raceT: () => G.raceT,
+  standings: () => SKY.standings(G).map(k => ({
+    short: k.name, lap: k.lap, finished: k.finished,
+    finishT: k.finishT, progress: k.progress,
+  })),
+  fastForward(seconds) {
+    G.frozen = false;
+    let t = 0;
+    while (t < seconds && G.state !== "finish") {
+      SKY.stepRace(G, 1 / 60, humanInput());
+      t += 1 / 60;
+    }
+    // Let the AI finish too, for a complete order.
+    let extra = 0;
+    while (extra < 40 && G.karts.some(k => !k.finished)) {
+      for (const k of G.karts) {
+        if (!k.finished) {
+          k.progress += 6200 / 60;
+          if (k.progress >= track.length * SKY.LAPS) {
+            k.finished = true; k.finishT = G.raceT + extra;
+          }
         }
       }
-      updateHud(true);
-      renderer.draw(race, view);
+      extra += 1 / 60;
     }
-  };
-})();
+    updateHud();
+  },
+};

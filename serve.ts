@@ -1,5 +1,5 @@
 // serve.ts — tiny static server for game/ (Node 22, standard library
-// only), so Sunset Cay GP can be played locally with no build step:
+// only), so Skyfall Isles GP can be played locally with no build step:
 //   node serve.ts        then open http://localhost:8080
 
 import { createServer } from 'node:http';
@@ -35,5 +35,5 @@ createServer(async (req, res) => {
     res.end('not found');
   }
 }).listen(port, () => {
-  console.log('Sunset Cay GP at http://localhost:' + port);
+  console.log('Skyfall Isles GP at http://localhost:' + port);
 });

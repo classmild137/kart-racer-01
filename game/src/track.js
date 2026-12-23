@@ -1,177 +1,180 @@
-// track.js — Sunset Cay circuit: segment road builder, scenery placement,
-// item-box rows, boost pads and the tide-causeway shortcut strip.
-'use strict';
-window.KART = window.KART || {};
+// Skyfall Isles GP — circuit definition.
+//
+// A floating-island circuit above a sea of clouds, built from short road
+// segments (the classic pseudo-3D racer model): every segment has a curve
+// and a height, and the renderer projects a window of them each frame.
+// Five themed zones ring the lap — dawn harbour, crystal canyon, rainbow
+// falls, lantern village and the aurora summit — each with its own sky
+// palette, ground colours and roadside scenery, so a lap constantly
+// changes mood. Scenery placement is seeded, so the track is identical
+// every load and screenshots are reproducible.
+"use strict";
+window.SKY = window.SKY || {};
 
-const SEG_LEN = 200;          // world units per road segment
-const RUMBLE = 3;             // segments per rumble-strip band
-const ROAD_W = 2100;          // half width of the asphalt
-const LAPS = 3;
+SKY.SEG_LEN = 200;          // world units per segment
+SKY.ROAD_W = 2100;          // road half-width in world units
+SKY.CAM_H = 1080;           // camera height above the road
+SKY.DRAW_DIST = 96;         // segments drawn ahead
+SKY.LAPS = 3;
 
-function lastY(segs) { return segs.length === 0 ? 0 : segs[segs.length - 1].p2.world.y; }
+// Zone palettes: sky gradient stops, ground pair, rumble pair, road pair,
+// and the accent used for edge glow lines and gates.
+SKY.ZONES = [
+  { name: "Dawn Harbour", sky: ["#2b1b69", "#7b2d8b", "#ff7e5f", "#ffd9a0"],
+    ground: ["#2fae72", "#27965f"], rumble: ["#ff5d73", "#fff3e2"],
+    road: ["#3d3a5c", "#373454"], accent: "#ffd23f", fog: "rgba(255,150,110," },
+  { name: "Crystal Canyon", sky: ["#160b3d", "#3b1d7a", "#8b3fa0", "#e88bb0"],
+    ground: ["#5b3a8e", "#4c2f7a"], rumble: ["#37e0d4", "#f4f0ff"],
+    road: ["#332b52", "#2d2649"], accent: "#37e0d4", fog: "rgba(150,110,220," },
+  { name: "Rainbow Falls", sky: ["#1d3a8f", "#2f7fd0", "#57c8e8", "#c9f2e4"],
+    ground: ["#35b57f", "#2ca06e"], rumble: ["#ff5d8f", "#ffffff"],
+    road: ["#3a4066", "#343a5e"], accent: "#ff5d8f", fog: "rgba(140,210,240," },
+  { name: "Lantern Village", sky: ["#1a1440", "#4a2060", "#a03a5e", "#ff9e64"],
+    ground: ["#2e7d5b", "#26694c"], rumble: ["#ffb84d", "#fff6e0"],
+    road: ["#3b3358", "#352d50"], accent: "#ffb84d", fog: "rgba(220,140,120," },
+  { name: "Aurora Summit", sky: ["#050d2e", "#0d2a5e", "#14524e", "#7fe8c8"],
+    ground: ["#dfeef7", "#c9e2f2"], rumble: ["#37e0a0", "#ffffff"],
+    road: ["#2c3557", "#272f4f"], accent: "#5cf2b8", fog: "rgba(110,220,190," },
+];
 
-function addSegment(segs, curve, y) {
-  const n = segs.length;
-  segs.push({
-    index: n,
-    curve: curve,
-    p1: { world: { y: lastY(segs), z: n * SEG_LEN }, camera: {}, screen: {} },
-    p2: { world: { y: y, z: (n + 1) * SEG_LEN }, camera: {}, screen: {} },
-    sprites: [],
-    cars: [],
-    itemRow: null,      // [{offset, taken, respawnAt}] when this segment holds item boxes
-    boostPad: 0,        // -1 / +1 side, 0 = none
-    causeway: 0,        // shortcut strip side (-1 left, +1 right), 0 = none
-    startLine: false,
-    fog: 0,
-    clip: 0,
-    looped: false,
-    band: Math.floor(n / RUMBLE) % 2
-  });
-}
-
-function easeInOut(a, b, t) { return a + (b - a) * (-Math.cos(t * Math.PI) / 2 + 0.5); }
-function easeIn(a, b, t) { return a + (b - a) * t * t; }
-
-function addRoad(segs, enter, hold, leave, curve, dy) {
-  const startY = lastY(segs);
-  const endY = startY + dy * SEG_LEN;
-  const total = enter + hold + leave;
-  for (let n = 0; n < enter; n++)
-    addSegment(segs, easeIn(0, curve, n / enter), easeInOut(startY, endY, n / total));
-  for (let n = 0; n < hold; n++)
-    addSegment(segs, curve, easeInOut(startY, endY, (enter + n) / total));
-  for (let n = 0; n < leave; n++)
-    addSegment(segs, easeInOut(curve, 0, n / leave), easeInOut(startY, endY, (enter + hold + n) / total));
-}
-
-function addSprite(segs, n, kind, offset, scale) {
-  const seg = segs[((n % segs.length) + segs.length) % segs.length];
-  seg.sprites.push({ kind: kind, offset: offset, scale: scale || 1 });
-}
-
-// Deterministic scenery scatter so every load (and screenshot) matches.
-function mulberry(seed) {
+// Deterministic RNG so scenery, crowd colours and speckles never shuffle.
+SKY.rng = function (seed) {
+  let s = seed >>> 0;
   return function () {
-    seed |= 0; seed = seed + 0x6D2B79F5 | 0;
-    let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
-    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
-    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
   };
-}
+};
+SKY.clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+SKY.lerp = (a, b, t) => a + (b - a) * t;
+// Stable per-segment hash for ground speckles / flower dots.
+SKY.hash = function (n) {
+  let x = Math.sin(n * 127.1 + 311.7) * 43758.5453;
+  return x - Math.floor(x);
+};
 
-function buildTrack() {
-  const segs = [];
-  // The lap: start straight past the grandstand, palm esses, a climb to the
-  // lighthouse, the long sea sweeper, hairpin, causeway cut, harbour chicane.
-  addRoad(segs, 25, 25, 25, 0, 0);        // start / finish straight
-  addRoad(segs, 30, 30, 30, 2, 6);        // gentle right, rising
-  addRoad(segs, 25, 25, 25, -3, 4);       // palm esses left
-  addRoad(segs, 25, 25, 25, 3, -2);       // esses right
-  addRoad(segs, 35, 35, 35, 0, 14);       // lighthouse climb
-  addRoad(segs, 30, 30, 30, -4, 2);       // crest sweeper left
-  addRoad(segs, 40, 40, 40, -2, -16);     // long sea sweeper, descending
-  addRoad(segs, 20, 20, 20, 5, 0);        // hairpin right (causeway inside)
-  addRoad(segs, 25, 25, 25, 1, 3);        // beach run
-  addRoad(segs, 20, 20, 20, -5, 0);       // harbour chicane left
-  addRoad(segs, 20, 20, 20, 4, -3);       // chicane right
-  addRoad(segs, 30, 30, 30, -1, -8);      // downhill to the line
-  addRoad(segs, 20, 20, 20, 0, 0);        // home straight
-
-  const N = segs.length;
-  const rnd = mulberry(20261223);
-
-  // Start line + grid paint zone.
-  for (let n = 0; n < 4; n++) segs[n].startLine = true;
-
-  // Item-box rows: three boxes across the road, respawning.
-  const itemRowsAt = [70, 210, 360, 560, 720, 900];
-  for (const at of itemRowsAt) {
-    if (at >= N) continue;
-    segs[at].itemRow = [-0.55, 0, 0.55].map(function (off) {
-      return { offset: off, taken: false, respawnAt: 0 };
-    });
-  }
-
-  // Boost pads on corner exits, alternating sides.
-  const padsAt = [[150, -0.45], [300, 0.45], [500, -0.45], [700, 0.45], [860, -0.45], [985, 0.4]];
-  for (const pair of padsAt) if (pair[0] < N) segs[pair[0]].boostPad = pair[1];
-
-  // Tide causeway: paved shortcut strip inside the hairpin (right side).
-  // Riding it skips the sand slowdown and the worst of the centrifugal push.
-  for (let n = 638; n < 688 && n < N; n++) segs[n].causeway = 1;
-
-  // --- Scenery -------------------------------------------------------------
-  // Start/finish: gantry, grandstands, bunting poles, crowd.
-  addSprite(segs, 2, 'gantry', 0, 1);
-  for (let n = 6; n < 66; n += 12) {
-    addSprite(segs, n, 'grandstand', -2.6, 1);
-    addSprite(segs, n + 6, 'grandstand', 2.6, 1);
-  }
-  for (let n = 0; n < 80; n += 8) {
-    addSprite(segs, n, 'bunting', -1.7, 1);
-    addSprite(segs, n + 4, 'bunting', 1.7, 1);
-  }
-  // Billboards around the lap.
-  const boards = [[110, -2.4, 'boardSunset'], [260, 2.4, 'boardTurbo'], [400, -2.4, 'boardDrift'],
-    [600, 2.4, 'boardSunset'], [790, -2.4, 'boardTurbo'], [940, 2.4, 'boardDrift']];
-  for (const b of boards) if (b[0] < N) addSprite(segs, b[0], b[2], b[1], 1);
-  // Lighthouse on the crest, sailboats off the sea sweeper, balloons.
-  addSprite(segs, 405, 'lighthouse', -3.4, 1);
-  for (let n = 520; n < 625; n += 22) addSprite(segs, n, 'sailboat', -4.5 - rnd() * 2, 1);
-  addSprite(segs, 180, 'balloon', -5, 1);
-  addSprite(segs, 560, 'balloon', 5, 1);
-  addSprite(segs, 880, 'balloon', -5.5, 1);
-  // Causeway flags marking the shortcut.
-  for (let n = 640; n < 688; n += 6) addSprite(segs, n, 'flag', 2.05, 1);
-  // Palms, bushes, rocks, umbrellas, tire stacks everywhere else.
-  const kinds = ['palm', 'palm', 'palm', 'bush', 'rock', 'umbrella', 'tires', 'palm'];
-  for (let n = 84; n < N; n += 3) {
-    if (rnd() < 0.62) {
-      const side = rnd() < 0.5 ? -1 : 1;
-      const kind = kinds[Math.floor(rnd() * kinds.length)];
-      addSprite(segs, n, kind, side * (1.9 + rnd() * 2.6), 0.85 + rnd() * 0.5);
-    }
-    if (rnd() < 0.3) {
-      const side = rnd() < 0.5 ? -1 : 1;
-      addSprite(segs, n + 1, 'palm', side * (3.4 + rnd() * 3), 1.1 + rnd() * 0.6);
-    }
-  }
-  return segs;
-}
-
-// 2D outline of the circuit for the minimap: a closed Catmull-Rom loop
-// through hand-placed control points (start straight at the bottom, palm
-// esses, lighthouse climb, sea sweeper, hairpin, chicane), one point per
-// road segment so kart dots track their true lap position.
-function trackOutline(segs) {
-  const ctrl = [
-    [16, 56], [36, 61], [57, 59], [73, 51], [84, 39], [79, 25], [65, 15],
-    [50, 20], [38, 11], [24, 15], [13, 27], [19, 41], [10, 50]
+SKY.buildTrack = function () {
+  // [segments, curve, hill, zone] — curve > 0 bends right, hill is the
+  // total height gained across the section (eased in and out).
+  const plan = [
+    [50, 0.0, 0, 0],     // harbour start straight, grandstands
+    [40, 2.1, 500, 0],   // right sweeper past the balloons
+    [32, -3.1, 700, 1],  // crystal esses
+    [32, 3.2, 500, 1],
+    [40, 1.4, 1600, 1],  // canyon climb
+    [40, 5.0, -400, 2],  // the falls hairpin (rainbow shortcut inside)
+    [46, 0.0, -900, 2],  // rainbow falls straight
+    [40, -2.6, -300, 3], // lantern village left
+    [27, 3.6, 200, 3],   // village chicane
+    [27, -3.6, 200, 3],
+    [48, -1.5, 2200, 4], // aurora summit climb
+    [46, 2.6, -2600, 4], // downhill sweeper off the summit
+    [56, 0.4, -600, 0],  // final run back to the harbour
   ];
-  const pts = [];
-  const M = ctrl.length;
-  for (let i = 0; i < segs.length; i++) {
-    const t = (i / segs.length) * M;
-    const j = Math.floor(t) % M, f = t - Math.floor(t);
-    const p0 = ctrl[(j + M - 1) % M], p1 = ctrl[j];
-    const p2 = ctrl[(j + 1) % M], p3 = ctrl[(j + 2) % M];
-    function cr(a, b, c, d) {
-      return 0.5 * ((2 * b) + (-a + c) * f +
-        (2 * a - 5 * b + 4 * c - d) * f * f +
-        (-a + 3 * b - 3 * c + d) * f * f * f);
+  const segs = [];
+  let y = 0;
+  for (const [len, curve, hill, zone] of plan) {
+    const y0 = y;
+    for (let i = 0; i < len; i++) {
+      const t = i / len, t2 = (i + 1) / len;
+      const ease = (u) => u * u * (3 - 2 * u);
+      segs.push({
+        index: segs.length, curve, zone,
+        y1: y0 + hill * ease(t), y2: y0 + hill * ease(t2),
+        sprites: [], boxes: [], pads: [], shortcut: false,
+        p1: { world: { x: 0, y: 0, z: 0 }, screen: {} },
+        p2: { world: { x: 0, y: 0, z: 0 }, screen: {} },
+      });
     }
-    pts.push({ x: cr(p0[0], p1[0], p2[0], p3[0]), y: cr(p0[1], p1[1], p2[1], p3[1]) });
+    y = y0 + hill;
+  }
+  const N = segs.length;
+  // Close the loop vertically: bleed any residual height out evenly.
+  for (let i = 0; i < N; i++) {
+    const drop = y * (i / N), drop2 = y * ((i + 1) / N);
+    segs[i].y1 -= drop; segs[i].y2 -= drop2;
+    segs[i].p1.world = { x: 0, y: segs[i].y1, z: i * SKY.SEG_LEN };
+    segs[i].p2.world = { x: 0, y: segs[i].y2, z: (i + 1) * SKY.SEG_LEN };
+  }
+  // Blend factor toward the next zone's palette over the last 16 segments
+  // of each zone run, so skies melt instead of snapping.
+  for (let i = 0; i < N; i++) {
+    let d = 0;
+    while (d < 16 && segs[(i + d) % N].zone === segs[i].zone) d++;
+    segs[i].blend = d >= 16 ? 0 : 1 - d / 16;
+    segs[i].nextZone = segs[(i + 16) % N].zone;
+  }
+
+  const rnd = SKY.rng(20261223);
+  const add = (i, type, offset, scale) =>
+    segs[((i % N) + N) % N].sprites.push({ type, offset, scale: scale || 1, seed: rnd() });
+
+  // Roadside dressing per zone. Density is the point: something characterful
+  // every few segments on both sides, near and far.
+  const dressing = [
+    ["stand", "flag", "balloon", "pine", "lamp", "island"],
+    ["crystal", "crystal", "rock", "pine", "lamp", "island"],
+    ["waterfall", "pine", "balloon", "flower", "lamp", "island"],
+    ["house", "lantern", "pine", "lantern", "house", "island"],
+    ["pine", "crystal", "snowman", "lamp", "pine", "island"],
+  ];
+  for (let i = 6; i < N; i++) {
+    const z = segs[i].zone;
+    if (i % 3 === 0) add(i, dressing[z][(rnd() * 6) | 0], -(1.45 + rnd() * 1.5), 0.8 + rnd() * 0.9);
+    if (i % 3 === 1) add(i, dressing[z][(rnd() * 6) | 0], 1.45 + rnd() * 1.5, 0.8 + rnd() * 0.9);
+    if (i % 5 === 2) add(i, "cloud", (rnd() < 0.5 ? -1 : 1) * (1.55 + rnd() * 0.9), 0.9 + rnd() * 1.1);
+    if (i % 11 === 4) add(i, "island", (rnd() < 0.5 ? -1 : 1) * (3.4 + rnd() * 2.2), 1.6 + rnd() * 1.4);
+    if (i % 7 === 3) add(i, "flag", (rnd() < 0.5 ? -1 : 1) * 1.22, 0.85);
+    // Chevron boards on the outside of real bends.
+    if (Math.abs(segs[i].curve) > 2.4 && i % 6 === 0)
+      add(i, "chevron", (segs[i].curve > 0 ? -1 : 1) * 1.3, 1);
+  }
+  // Grandstands + start gantry at the harbour line.
+  for (const i of [2, 10, 18, N - 14, N - 6]) { add(i, "stand", -2.1, 1.25); add(i + 4, "stand", 2.1, 1.25); }
+  add(0, "gantry", 0, 1);
+  // Zone gates: a banner arch as each new world begins.
+  let prevZone = segs[N - 1].zone;
+  const marks = {};
+  for (let i = 0; i < N; i++) {
+    if (segs[i].zone !== prevZone) {
+      add(i, "gate", 0, 1);
+      if (marks[segs[i].zone] === undefined) marks[segs[i].zone] = i;
+      prevZone = segs[i].zone;
+    }
+  }
+  // Lantern strings across the village road.
+  for (let i = 0; i < N; i++)
+    if (segs[i].zone === 3 && i % 9 === 0) add(i, "lanternString", 0, 1);
+  // The rainbow shortcut: a paved ribbon inside the falls hairpin.
+  for (let i = 0; i < N; i++)
+    if (segs[i].zone === 2 && segs[i].curve > 4) segs[i].shortcut = true;
+
+  // Item boxes: rows of three, respawning. Boost pads on corner exits.
+  for (let i = 30; i < N; i += 46) {
+    for (const x of [-0.55, 0, 0.55]) segs[i].boxes.push({ x, timer: 0, seed: rnd() });
+    segs[i + 1].boxes = segs[i].boxes;
+  }
+  for (let i = 12; i < N; i++) {
+    const c = Math.abs(segs[i].curve), ahead = Math.abs(segs[(i + 8) % N].curve);
+    if (c > 2.2 && ahead < c - 1.2 && i % 4 === 0) segs[i].pads.push({ x: segs[i].curve > 0 ? 0.45 : -0.45 });
+  }
+
+  // Minimap outline: integrate heading from curve, then normalise.
+  const pts = [];
+  let hx = 0, hy = 0, heading = -Math.PI / 2;
+  const totalCurve = segs.reduce((a, sg) => a + sg.curve, 0);
+  for (let i = 0; i < N; i++) {
+    pts.push([hx, hy]);
+    heading += segs[i].curve * (Math.PI * 2 / totalCurve);
+    hx += Math.cos(heading); hy += Math.sin(heading);
   }
   let minX = 1e9, maxX = -1e9, minY = 1e9, maxY = -1e9;
-  for (const p of pts) {
-    minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
-    minY = Math.min(minY, p.y); maxY = Math.max(maxY, p.y);
+  for (const [px, py] of pts) {
+    minX = Math.min(minX, px); maxX = Math.max(maxX, px);
+    minY = Math.min(minY, py); maxY = Math.max(maxY, py);
   }
-  return { pts: pts, minX: minX, maxX: maxX, minY: minY, maxY: maxY };
-}
+  const mapPts = pts.map(([px, py]) => [
+    (px - minX) / (maxX - minX), (py - minY) / (maxY - minY)]);
 
-window.KART.track = {
-  SEG_LEN: SEG_LEN, RUMBLE: RUMBLE, ROAD_W: ROAD_W, LAPS: LAPS,
-  buildTrack: buildTrack, trackOutline: trackOutline, mulberry: mulberry
+  return { segs, N, length: N * SKY.SEG_LEN, marks, mapPts };
 };
